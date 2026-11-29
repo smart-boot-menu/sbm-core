@@ -8,8 +8,10 @@ User=sbm
 Group=sbm
 Environment=XDG_RUNTIME_DIR=/run/user/1000
 Environment=HOME=/var/lib/sbm
+Environment=WAYLAND_DISPLAY=wayland-0
 ExecStart=/usr/bin/wayvnc --config /var/lib/sbm/wayvnc.cfg
 Restart=on-failure
+RestartSec=2
 
 [Install]
 WantedBy=multi-user.target

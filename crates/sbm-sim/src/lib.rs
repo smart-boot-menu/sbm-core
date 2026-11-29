@@ -238,6 +238,16 @@ impl Session {
     /// should leave Core after the response is sent.
     pub fn handle(&self, request: ClientRequest) -> (ClientResponse, Option<PowerOutcome>) {
         match request {
+            ClientRequest::SetBrightness { .. } => (
+                ClientResponse::Error {
+                    message: "Display brightness is unavailable in the simulator".into(),
+                    code: None,
+                },
+                None,
+            ),
+            ClientRequest::InternalInstall { .. } => {
+                (ack("SIMULATED: Internal installation is unavailable"), None)
+            }
             ClientRequest::Snapshot => (
                 ClientResponse::Snapshot {
                     snapshot: Box::new(self.snapshot()),

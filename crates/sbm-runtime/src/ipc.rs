@@ -56,11 +56,19 @@ pub struct SystemSnapshot {
     pub installed_os: Vec<InstalledOs>,
     #[serde(default)]
     pub boot_targets: Vec<BootTarget>,
+    #[serde(default)]
+    pub boot_events: Vec<serde_json::Value>,
     pub nics: Vec<NicStatus>,
     pub tools: Vec<ToolReport>,
     pub handoff: String,
     pub handoff_verified: bool,
     pub renderer: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub brightness_percent: Option<u8>,
+    #[serde(default)]
+    pub ssh_connected: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ssh_host_fingerprint: Option<String>,
     pub remote_enabled: bool,
     pub remote_detail: String,
 }
@@ -94,6 +102,7 @@ pub enum PowerAction {
 pub enum ClientRequest {
     Snapshot,
     UiReady,
+    SetBrightness { percent: u8 },
     Launch { tool: LaunchTool },
     Power { action: PowerAction },
     RemoteStatus,
@@ -101,13 +110,19 @@ pub enum ClientRequest {
     RemoteDisable,
     ToolProbe,
     ValidatePlan { plan: Box<StorageOperationPlan> },
+    InternalInstall { request: serde_json::Value },
 }
+
+pub const MIN_BRIGHTNESS_PERCENT: u8 = 10;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "status", rename_all = "snake_case")]
 pub enum ClientResponse {
     Snapshot {
         snapshot: Box<SystemSnapshot>,
+    },
+    Brightness {
+        percent: u8,
     },
     Tools {
         tools: Vec<ToolReport>,
@@ -119,6 +134,9 @@ pub enum ClientResponse {
     },
     Plan {
         decision: PlanDecision,
+    },
+    InternalInstall {
+        report: serde_json::Value,
     },
     Ack {
         message: String,
@@ -240,11 +258,15 @@ pub fn empty_snapshot() -> SystemSnapshot {
         disks: Vec::new(),
         installed_os: Vec::new(),
         boot_targets: Vec::new(),
+        boot_events: Vec::new(),
         nics: Vec::new(),
         tools: Vec::new(),
         handoff: "no EFI handoff file".to_string(),
         handoff_verified: false,
         renderer: String::new(),
+        brightness_percent: None,
+        ssh_connected: false,
+        ssh_host_fingerprint: None,
         remote_enabled: false,
         remote_detail: "remote access is disabled".to_string(),
     }

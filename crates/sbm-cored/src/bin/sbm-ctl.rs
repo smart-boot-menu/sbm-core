@@ -1,14 +1,52 @@
+use serde_json::{Value, json};
 use std::env;
+use std::io::{self, IsTerminal, Write};
 use std::process::exit;
 
-use sbm_runtime::ipc::{ClientRequest, LaunchTool, PowerAction};
+use sbm_runtime::ipc::{
+    ClientRequest, ClientResponse, LaunchTool, MIN_BRIGHTNESS_PERCENT, PowerAction,
+};
 use sbm_runtime::transact;
 
 fn main() {
     let args: Vec<String> = env::args().skip(1).collect();
     let request = match args.first().map(String::as_str) {
+        Some("internal-install") => {
+            if let Err(err) = internal_install(&args[1..]) {
+                eprintln!("{err}");
+                exit(1);
+            }
+            return;
+        }
         None | Some("snapshot") => ClientRequest::Snapshot,
+        Some("brightness") => {
+            let percent = match &args[1..] {
+                [value] => value
+                    .parse::<u8>()
+                    .ok()
+                    .filter(|p| (MIN_BRIGHTNESS_PERCENT..=100).contains(p)),
+                _ => None,
+            };
+            let Some(percent) = percent else {
+                eprintln!("Usage: sbm-ctl brightness <{MIN_BRIGHTNESS_PERCENT}-100>");
+                exit(2);
+            };
+            ClientRequest::SetBrightness { percent }
+        }
         Some("tools") => ClientRequest::ToolProbe,
+        Some("install-desktop") => {
+            let status = std::process::Command::new("/usr/lib/sbm/install-desktop")
+                .args(&args[1..])
+                .status();
+            match status {
+                Ok(st) if st.success() => return,
+                Ok(st) => exit(st.code().unwrap_or(1)),
+                Err(err) => {
+                    eprintln!("failed to run /usr/lib/sbm/install-desktop: {err}");
+                    exit(1);
+                }
+            }
+        }
         Some("gparted") => ClientRequest::Launch {
             tool: LaunchTool::Gparted,
         },
@@ -40,7 +78,7 @@ fn main() {
         }
         Some("help") | Some("--help") => {
             eprintln!(
-                "usage: sbm-ctl [snapshot|tools|gparted|terminal|remote-status|remote-enable|remote-disable|reboot|shutdown|boot-manager|boot-target <id>]"
+                "usage: sbm-ctl [snapshot|brightness <percent>|tools|install-desktop|gparted|terminal|remote-status|remote-enable|remote-disable|reboot|shutdown|boot-manager|boot-target <id>]"
             );
             return;
         }
@@ -50,6 +88,12 @@ fn main() {
         }
     };
     match transact(&request) {
+        Ok(ClientResponse::Error { message, .. })
+            if matches!(request, ClientRequest::SetBrightness { .. }) =>
+        {
+            eprintln!("{message}");
+            exit(1);
+        }
         Ok(response) => {
             println!(
                 "{}",
@@ -61,4 +105,97 @@ fn main() {
             exit(1);
         }
     }
+}
+
+fn submit_install(request: Value) -> Result<Value, String> {
+    let mut request = request;
+    loop {
+        match transact(&ClientRequest::InternalInstall { request })? {
+            sbm_runtime::ipc::ClientResponse::InternalInstall { report } => {
+                match report["state"].as_str() {
+                    Some("done") => return Ok(report["report"].clone()),
+                    Some("failed") => {
+                        return Err(report["message"]
+                            .as_str()
+                            .unwrap_or("Internal install failed")
+                            .into());
+                    }
+                    Some("running") => {
+                        std::thread::sleep(std::time::Duration::from_millis(400));
+                        request = json!({"action": "status", "job_id": report["job_id"]});
+                    }
+                    _ => return Ok(report),
+                }
+            }
+            sbm_runtime::ipc::ClientResponse::Error { message, .. } => return Err(message),
+            _ => return Err("Unexpected internal installer response".into()),
+        }
+    }
+}
+
+fn internal_install(args: &[String]) -> Result<(), String> {
+    let report = match args {
+        [op] if op == "inspect" => submit_install(json!({"action": "inspect"}))?,
+        [op, disk, profile] if op == "preview" => submit_install(json!({"action": "prepare", "disk_id": disk, "profile": profile}))?,
+        [op, disk, profile] if op == "install" => {
+            let plan = submit_install(json!({"action": "prepare", "disk_id": disk, "profile": profile}))?;
+            confirm_install(&plan)?
+        }
+        [op, disk, action] if op == "maintenance" => {
+            let plan = submit_install(json!({"action": "prepare_maintenance", "disk_id": disk, "operation": action}))?;
+            confirm_install(&plan)?
+        }
+        [op, disk, partuuid, mib] if op == "preview-shrink" || op == "shrink" => {
+            let mib = mib.parse::<u64>().map_err(|err| err.to_string())?;
+            let plan = submit_install(json!({"action": "prepare_resize", "disk_id": disk, "partuuid": partuuid, "mib": mib, "download": true}))?;
+            if op == "shrink" { confirm_install(&plan)? } else { plan }
+        }
+        _ => return Err("Usage: sbm-ctl internal-install inspect | preview <disk-id> <full|uefi_only> | install <disk-id> <full|uefi_only> | preview-shrink/shrink <disk-id> <partuuid> <MiB> | maintenance <disk-id> <repair|uninstall|remove_partitions|rollback>".into()),
+    };
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&report).map_err(|err| err.to_string())?
+    );
+    Ok(())
+}
+
+fn confirm_install(plan: &Value) -> Result<Value, String> {
+    let tty = std::fs::read_link("/proc/self/fd/0").ok();
+    if !io::stdin().is_terminal()
+        || !tty.as_deref().and_then(|p| p.to_str()).is_some_and(|p| {
+            p == "/dev/console"
+                || p.strip_prefix("/dev/tty")
+                    .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+        })
+    {
+        return Err("Confirm this plan at the local Recovery Linux console".into());
+    }
+    println!(
+        "{}",
+        serde_json::to_string_pretty(plan).map_err(|err| err.to_string())?
+    );
+    let id = plan["storage"]["plan_id"]
+        .as_str()
+        .ok_or("Missing reviewed plan ID")?;
+    let bitlocker = plan["bitlocker"] == true;
+    let backup = plan["storage"]["destructive"] == true;
+    let mut confirmation = format!("APPLY {id}");
+    if backup {
+        confirmation.push_str(" WITH BACKUP");
+    }
+    if bitlocker {
+        confirmation.push_str(" WITH RECOVERY KEY");
+    }
+    print!("Type {confirmation} to apply: ");
+    io::stdout().flush().map_err(|err| err.to_string())?;
+    let mut input = String::new();
+    io::stdin()
+        .read_line(&mut input)
+        .map_err(|err| err.to_string())?;
+    if input.trim() != confirmation {
+        return Err("Plan was not confirmed".into());
+    }
+    submit_install(
+        json!({"action": "apply", "plan_id": id, "bitlocker_ack": bitlocker, "backup_ack": backup}),
+    )
 }

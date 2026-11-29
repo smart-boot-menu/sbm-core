@@ -163,9 +163,22 @@ impl HandoffLoad {
                 SbmErrorCode::TargetNotFound,
             ));
         }
+        self.make_boot_request(target_id, now)
+    }
+
+    pub fn picker_request(&self, now: i64) -> Result<LocalBootRequest, (String, SbmErrorCode)> {
+        self.make_boot_request(BootTargetId("sbm:picker".into()), now)
+    }
+
+    fn make_boot_request(
+        &self,
+        target_id: BootTargetId,
+        now: i64,
+    ) -> Result<LocalBootRequest, (String, SbmErrorCode)> {
         let payload = self
             .payload
             .as_ref()
+            .filter(|_| self.verified)
             .ok_or_else(|| ("no integrated handoff".into(), SbmErrorCode::TargetNotFound))?;
         let mut seed = [0; 16];
         std::fs::File::open("/dev/urandom")

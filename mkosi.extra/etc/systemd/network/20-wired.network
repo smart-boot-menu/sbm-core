@@ -4,6 +4,7 @@ Name=en* eth* usb*
 [Network]
 DHCP=yes
 LinkLocalAddressing=ipv6
+MulticastDNS=yes
 
 [DHCP]
 RouteMetric=100

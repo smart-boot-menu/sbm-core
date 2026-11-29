@@ -1,0 +1,22 @@
+[package]
+name = "sbm-recovery-ui"
+description = "Zero-bloat pure-Rust direct-framebuffer (/dev/fb0 + evdev) Recovery Linux GUI with built-in QOI remote screen streaming."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+ab_glyph = "0.2"
+sbm-runtime = { path = "../sbm-runtime" }
+sbm-types.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+rustix = { version = "0.38.44", default-features = false, features = ["std", "termios"] }
+
+[[bin]]
+name = "sbm-recovery-ui"
+path = "src/main.rs"

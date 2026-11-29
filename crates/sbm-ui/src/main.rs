@@ -439,7 +439,7 @@ impl App {
             role_text("Remote access", TextRole::Heading, s),
             role_text(snapshot.remote_detail.clone(), TextRole::Body, s),
             role_text(
-                "wayvnc stays off until an operator enables it. It binds to 127.0.0.1 and requires a password.",
+                "Remote access is headless SSH + authenticated Control/OTA only (no LAN remote GUI). It stays off unless explicitly provisioned on the USB via SBM Manager. Press Disable at any time to revoke all listeners immediately.",
                 TextRole::Caption,
                 s,
             )
@@ -455,6 +455,31 @@ impl App {
             .spacing(10),
         ]
         .spacing(8);
+        let lan_ips: Vec<String> = snapshot
+            .nics
+            .iter()
+            .flat_map(|n| n.addresses.iter())
+            .filter(|a| !a.starts_with("127.") && !a.starts_with("::1") && !a.starts_with("fe80"))
+            .cloned()
+            .collect();
+        col = col.push(fact(
+            "mDNS host",
+            format!("{}.local", snapshot.hostname),
+            TextRole::Technical,
+            s,
+            muted,
+        ));
+        col = col.push(fact(
+            "LAN IP",
+            if lan_ips.is_empty() {
+                "connecting / none yet".to_string()
+            } else {
+                lan_ips.join(", ")
+            },
+            TextRole::Technical,
+            s,
+            muted,
+        ));
         if let Some(password) = &self.password {
             col = col.push(role_text(
                 format!("Password for user sbm: {password}"),

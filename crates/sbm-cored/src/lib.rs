@@ -35,6 +35,13 @@ use sbm_runtime::plan::validate_plan;
 use sbm_runtime::{HandoffLoad, SBM_VERSION, SLOT_A_TARGET_ID};
 use sbm_types::{BootTargetId, ComponentKind, SCHEMA_VERSION_V1, SbmErrorCode};
 
+mod backlight;
+mod boot_switcher;
+mod internal_install;
+mod lan_ota;
+mod mdns;
+mod remote_screen;
+
 const BOOT_EFI_MOUNT: &str = "/run/sbm/boot-efi";
 
 enum AfterAction {
@@ -75,6 +82,7 @@ pub fn serve() -> Result<(), String> {
         boot.backing_disk.as_deref().unwrap_or("none"),
         boot.handoff_verified,
     ));
+    lan_ota::spawn_boot_provisioning();
     eprintln!("sbm-cored listening on {SOCKET_PATH}");
     for connection in listener.incoming() {
         let mut stream = match connection {
@@ -107,7 +115,15 @@ pub fn serve() -> Result<(), String> {
                 continue;
             }
         };
-        let handled = handle(request);
+        let handled =
+            if matches!(request, ClientRequest::InternalInstall { .. }) && !root_peer(&stream) {
+                error(
+                    "Internal installation requires a local root operator",
+                    Some(SbmErrorCode::UnauthorizedScope),
+                )
+            } else {
+                handle(request)
+            };
         let _ = write_message(&mut stream, &handled.response);
         let _ = stream.flush();
         drop(stream);
@@ -187,6 +203,13 @@ fn handle(request: ClientRequest) -> Handled {
             },
             after: AfterAction::None,
         },
+        ClientRequest::SetBrightness { percent } => match backlight::set(percent) {
+            Ok(percent) => Handled {
+                response: ClientResponse::Brightness { percent },
+                after: AfterAction::None,
+            },
+            Err(message) => error(message, None),
+        },
         ClientRequest::UiReady => {
             let (handoff, mount) = read_handoff();
             let root_source = read_line("/run/sbm/root-source").unwrap_or_else(|| "unknown".into());
@@ -239,24 +262,29 @@ fn handle(request: ClientRequest) -> Handled {
             Err(message) => error(message, None),
         },
         ClientRequest::RemoteDisable => {
-            let _ = Command::new(systemctl_bin())
-                .args(["stop", "sbm-wayvnc.service"])
-                .status();
-            let _ = fs::remove_file("/var/lib/sbm/remote.authorized");
+            lan_ota::revoke_all();
             remote_response(None)
         }
         ClientRequest::ValidatePlan { plan } => {
-            let snap = snapshot();
-            let backing = snap.backing_disk.as_deref().and_then(|path| {
-                backing_disk(&snap.disks, path).map(|disk| disk.identity.stable_id.clone())
+            let disks = match discover_storage() {
+                Ok(disks) => disks,
+                Err(err) => return error(err, Some(SbmErrorCode::StorageIoError)),
+            };
+            let backing = current_backing_disk().and_then(|path| {
+                backing_disk(&disks, &path).map(|disk| disk.identity.stable_id.clone())
             });
-            let decision = validate_plan(&plan, snap.backing_protected, backing.as_deref());
+            let decision = validate_plan(
+                &plan,
+                toram_mode() == "backing-protected",
+                backing.as_deref(),
+            );
             Handled {
                 response: ClientResponse::Plan { decision },
                 after: AfterAction::None,
             }
         }
         ClientRequest::Power { action } => power(action),
+        ClientRequest::InternalInstall { request } => internal_install::handle(request),
     }
 }
 
@@ -266,8 +294,8 @@ fn snapshot() -> SystemSnapshot {
     snap.kernel = read_trimmed("/proc/sys/kernel/osrelease").unwrap_or_else(|| "unknown".into());
     snap.arch = std::env::consts::ARCH.to_string();
     let os_release = fs::read_to_string("/etc/os-release").unwrap_or_default();
-    snap.os_pretty =
-        read_os_release_value(&os_release, "PRETTY_NAME").unwrap_or_else(|| "SBM Core".to_string());
+    snap.os_pretty = read_os_release_value(&os_release, "PRETTY_NAME")
+        .unwrap_or_else(|| "Recovery Linux".to_string());
     let sbm_release = fs::read_to_string("/usr/lib/sbm/release").unwrap_or_default();
     snap.sbm_version = read_os_release_value(&sbm_release, "SBM_VERSION")
         .unwrap_or_else(|| SBM_VERSION.to_string());
@@ -286,26 +314,9 @@ fn snapshot() -> SystemSnapshot {
     snap.toram_mode = toram_mode();
     snap.backing_protected = snap.toram_mode == "backing-protected";
     snap.backing_disk = current_backing_disk();
-    if let Some(json) = command_stdout(
-        "/usr/bin/lsblk",
-        &[
-            "--json",
-            "-b",
-            "-o",
-            "NAME,PATH,TYPE,SIZE,MODEL,SERIAL,WWN,PTUUID,FSTYPE,LABEL,PARTLABEL,PARTTYPE,PARTUUID,MOUNTPOINT,RO,RM,TRAN,START,LOG-SEC,FSAVAIL,HOTPLUG",
-        ],
-    ) {
-        match parse_lsblk(&json, read_line("/run/sbm/root-source").as_deref()) {
-            Ok(mut disks) => {
-                annotate_health(&mut disks);
-                snap.installed_os = infer_installed_os(&disks);
-                snap.disks = disks;
-            }
-            Err(err) => eprintln!("lsblk parse: {err}"),
-        }
-    }
-    if let Some(json) = command_stdout("/usr/sbin/ip", &["-j", "addr"])
-        .or_else(|| command_stdout("/usr/bin/ip", &["-j", "addr"]))
+    snap.disks = snapshot_storage();
+    snap.installed_os = infer_installed_os(&snap.disks);
+    if let Some(json) = command_stdout(&ip_bin(), &["-j", "addr"])
         && let Ok(mut nics) = parse_ip_addr(&json)
     {
         for nic in &mut nics {
@@ -314,13 +325,37 @@ fn snapshot() -> SystemSnapshot {
         snap.nics = nics;
     }
     snap.tools = tool_presence();
-    let (handoff, _) = read_handoff();
+    let (handoff, boot_mount) = read_handoff_with(|uuid| {
+        select_integrated_esp(
+            &esp_candidates(&snap.disks),
+            uuid,
+            snap.backing_disk.as_deref(),
+        )
+    });
     snap.boot_targets = handoff.boot_targets();
+    snap.boot_events = boot_switcher::events(boot_mount.as_deref());
     snap.handoff = handoff.detail;
     snap.handoff_verified = handoff.verified;
-    snap.renderer = active_renderer();
-    snap.remote_enabled = remote_enabled();
-    snap.remote_detail = if snap.remote_enabled {
+    snap.renderer = active_renderer(boot_mount.as_deref());
+    snap.brightness_percent = backlight::status();
+    let lan_line = lan_ota::summary_line();
+    snap.ssh_connected = ssh_connected();
+    snap.ssh_host_fingerprint = lan_ota::ssh_host_fingerprint();
+    snap.remote_enabled = remote_enabled() || lan_line.is_some();
+    snap.remote_detail = if let Some(lan) = lan_line {
+        let ips: Vec<String> = snap
+            .nics
+            .iter()
+            .flat_map(|n| n.addresses.iter())
+            .filter(|a| !a.starts_with("127.") && !a.starts_with("::1") && !a.starts_with("fe80"))
+            .cloned()
+            .collect();
+        if ips.is_empty() {
+            lan
+        } else {
+            format!("{lan} · IP {}", ips.join(", "))
+        }
+    } else if remote_enabled() {
         "wayvnc is enabled on 127.0.0.1:5900 with authentication".to_string()
     } else {
         "remote access is disabled until an operator enables it".to_string()
@@ -328,21 +363,97 @@ fn snapshot() -> SystemSnapshot {
     snap
 }
 
-fn active_renderer() -> String {
+fn discover_storage() -> Result<Vec<sbm_runtime::DiscoveredDisk>, String> {
+    let json = command_stdout(
+        &lsblk_bin(),
+        &[
+            "--json", "-b", "-o",
+            "NAME,PATH,TYPE,SIZE,MODEL,SERIAL,WWN,PTUUID,FSTYPE,LABEL,PARTLABEL,PARTTYPE,PARTUUID,MOUNTPOINT,RO,RM,TRAN,START,LOG-SEC,FSAVAIL,HOTPLUG",
+        ],
+    )
+    .ok_or("lsblk unavailable for storage discovery")?;
+    parse_lsblk(&json, read_line("/run/sbm/root-source").as_deref())
+}
+
+struct StorageSnapshot {
+    checked: Instant,
+    generation: Option<String>,
+    mounts: Option<String>,
+    disks: Vec<sbm_runtime::DiscoveredDisk>,
+}
+
+fn snapshot_storage() -> Vec<sbm_runtime::DiscoveredDisk> {
+    static STORAGE: OnceLock<Mutex<Option<StorageSnapshot>>> = OnceLock::new();
+    let mut cache = STORAGE
+        .get_or_init(|| Mutex::new(None))
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    // Without a udev database, filesystem signatures and SMART checks hit the
+    // drives directly. Only display snapshots use the cache.
+    let generation = read_line("/sys/kernel/uevent_seqnum");
+    let mounts = fs::read_to_string("/proc/self/mountinfo").ok();
+    if let Some(stored) = cache.as_ref()
+        && stored.generation == generation
+        && stored.mounts == mounts
+        && stored.checked.elapsed() < Duration::from_secs(60)
+    {
+        return stored.disks.clone();
+    }
+    match discover_storage() {
+        Ok(mut disks) => {
+            annotate_health(&mut disks);
+            *cache = Some(StorageSnapshot {
+                checked: Instant::now(),
+                generation,
+                mounts,
+                disks: disks.clone(),
+            });
+            disks
+        }
+        Err(err) => {
+            eprintln!("storage discovery: {err}");
+            Vec::new()
+        }
+    }
+}
+
+fn esp_candidates(disks: &[sbm_runtime::DiscoveredDisk]) -> Vec<EspCandidate> {
+    disks
+        .iter()
+        .flat_map(|disk| {
+            disk.partitions.iter().map(|part| EspCandidate {
+                path: part.device_path.clone(),
+                partuuid: part.partuuid.clone(),
+                parttype: part.parttype.clone(),
+                fstype: part.fstype.clone(),
+                parent_disk: Some(disk.device_path.clone()),
+            })
+        })
+        .collect()
+}
+
+fn active_renderer(boot_mount: Option<&Path>) -> String {
     if let Some(live) = read_line("/run/user/1000/sbm-renderer") {
         return live;
     }
     let cmdline = fs::read_to_string("/proc/cmdline").unwrap_or_default();
     let forced = cmdline_value(&cmdline, "sbm.renderer").or_else(|| {
-        resolve_boot_esp_candidate()
-            .and_then(|esp| boot_efi_mount(&esp))
-            .ok()
+        boot_mount
             .and_then(|root| read_line(&root.join("EFI/sbm/state/renderer").to_string_lossy()))
     });
     renderer_hint(forced.as_deref(), Path::new("/dev/dri/renderD128").exists())
 }
 
 fn power(action: PowerAction) -> Handled {
+    if lan_ota::ota_in_progress() {
+        return error("Wait for OTA to finish before restarting", None);
+    }
+    if internal_install::busy() {
+        return error(
+            "Wait for the internal installer to finish before restarting",
+            None,
+        );
+    }
     match action {
         PowerAction::Reboot => {
             kmsg("SBM_POWER_ACTION action=reboot");
@@ -362,44 +473,54 @@ fn power(action: PowerAction) -> Handled {
                 after: AfterAction::PowerOff,
             }
         }
-        PowerAction::BootManager => {
-            kmsg("SBM_POWER_ACTION action=boot-manager");
-            Handled {
-                response: ClientResponse::Ack {
-                    message: "returning to the boot manager".to_string(),
-                },
-                after: AfterAction::Reboot,
-            }
+        PowerAction::BootManager => switch_boot(None),
+        PowerAction::BootTarget { target_id } => switch_boot(Some(target_id)),
+    }
+}
+
+fn switch_boot(target: Option<String>) -> Handled {
+    let target_id = target.as_deref().unwrap_or("sbm:picker");
+    let (handoff, mount) = read_handoff();
+    let root = mount.as_deref();
+    let request = match target.as_ref() {
+        Some(id) => handoff.boot_request(BootTargetId(id.clone()), unix_now()),
+        None => handoff.picker_request(unix_now()),
+    };
+    let request = match request {
+        Ok(request) => request,
+        Err((message, code)) => {
+            boot_switcher::record(root, target_id, None, "rejected", &message);
+            return error(message, Some(code));
         }
-        PowerAction::BootTarget { target_id } => {
-            let (handoff, mount) = read_handoff();
-            let command = match handoff.boot_request(BootTargetId(target_id), unix_now()) {
-                Ok(command) => command,
-                Err((message, code)) => return error(message, Some(code)),
-            };
-            let Some(root) = mount else {
-                return error(
-                    "boot ESP is unavailable",
-                    Some(SbmErrorCode::StorageIoError),
-                );
-            };
-            let bytes = match serde_json::to_vec(&command) {
-                Ok(bytes) => bytes,
-                Err(err) => return error(err.to_string(), Some(SbmErrorCode::InvalidSchema)),
-            };
-            if let Err(err) =
-                write_esp_record(&root.join("EFI/sbm/handoff/requested-command.json"), &bytes)
-            {
-                return error(err.to_string(), Some(SbmErrorCode::StorageIoError));
-            }
-            kmsg("SBM_POWER_ACTION action=boot-target");
-            Handled {
-                response: ClientResponse::Ack {
-                    message: "requested the next boot target".to_string(),
-                },
-                after: AfterAction::Reboot,
-            }
-        }
+    };
+    let schedule = root
+        .ok_or_else(|| "Verified boot ESP is unavailable".to_string())
+        .and_then(|root| {
+            boot_switcher::record(
+                Some(root),
+                target_id,
+                Some(&request.request_id),
+                "prepared",
+                "Verified integrated handoff",
+            );
+            resolve_boot_esp_candidate()
+                .and_then(|esp| boot_switcher::schedule(&esp, root, &request))
+        });
+    if let Err(message) = schedule {
+        boot_switcher::record(
+            root,
+            target_id,
+            Some(&request.request_id),
+            "rejected",
+            &message,
+        );
+        return error(message, Some(SbmErrorCode::StorageIoError));
+    }
+    Handled {
+        response: ClientResponse::Ack {
+            message: "Scheduled one-shot UEFI boot".into(),
+        },
+        after: AfterAction::Reboot,
     }
 }
 
@@ -439,6 +560,9 @@ fn authorize_xwayland_root(display: &str, wayland: &str, xauthority: Option<&str
 }
 
 fn launch_gparted() -> Result<String, String> {
+    if internal_install::busy() {
+        return Err("Close the internal installer before launching GParted".into());
+    }
     let path = first_existing(&[
         "/usr/libexec/gpartedbin",
         "/usr/sbin/gpartedbin",
@@ -609,11 +733,14 @@ fn enable_remote() -> Result<String, String> {
 }
 
 fn remote_response(password: Option<String>) -> Handled {
-    let enabled = remote_enabled();
+    let lan_line = lan_ota::summary_line();
+    let enabled = remote_enabled() || lan_line.is_some();
     Handled {
         response: ClientResponse::Remote {
             enabled,
-            detail: if enabled {
+            detail: if let Some(lan) = lan_line {
+                lan
+            } else if enabled {
                 "authenticated wayvnc on 127.0.0.1:5900".to_string()
             } else {
                 "disabled".to_string()
@@ -622,6 +749,44 @@ fn remote_response(password: Option<String>) -> Handled {
         },
         after: AfterAction::None,
     }
+}
+
+fn ssh_connected() -> bool {
+    // OpenSSH advertises authenticated sessions as user@TTY or user@notty.
+    // Its listener, pre-auth workers and privileged monitors use other titles.
+    fs::read_dir("/proc").is_ok_and(|entries| {
+        entries.flatten().any(|entry| {
+            if !entry
+                .file_name()
+                .as_encoded_bytes()
+                .iter()
+                .all(u8::is_ascii_digit)
+            {
+                return false;
+            }
+            let proc = entry.path();
+            fs::read_to_string(proc.join("comm")).is_ok_and(|comm| {
+                matches!(comm.trim(), "sshd" | "sshd-session")
+                    && fs::read(proc.join("cmdline"))
+                        .is_ok_and(|bytes| authenticated_ssh_title(&bytes))
+            })
+        })
+    })
+}
+
+fn authenticated_ssh_title(cmdline: &[u8]) -> bool {
+    let Some(title) = cmdline
+        .split(|b| *b == 0)
+        .next()
+        .and_then(|part| std::str::from_utf8(part).ok())
+    else {
+        return false;
+    };
+    title
+        .strip_prefix("sshd-session: ")
+        .or_else(|| title.strip_prefix("sshd: "))
+        .and_then(|session| session.split_once('@'))
+        .is_some_and(|(user, terminal)| !user.is_empty() && !terminal.trim().is_empty())
 }
 
 fn remote_enabled() -> bool {
@@ -646,61 +811,11 @@ fn resolve_boot_esp_candidate() -> Result<EspCandidate, String> {
 
 fn resolve_esp(expected: &str) -> Result<EspCandidate, String> {
     let backing = current_backing_disk();
-
-    let json = command_stdout(
-        "/usr/bin/lsblk",
-        &[
-            "--json",
-            "-b",
-            "-o",
-            "NAME,PATH,TYPE,PARTTYPE,PARTUUID,FSTYPE,PKNAME",
-        ],
+    select_integrated_esp(
+        &esp_candidates(&discover_storage()?),
+        expected,
+        backing.as_deref(),
     )
-    .ok_or_else(|| "lsblk unavailable for ESP discovery".to_string())?;
-    let value: serde_json::Value =
-        serde_json::from_str(&json).map_err(|err| format!("lsblk json parse failed: {err}"))?;
-    let devices = value
-        .get("blockdevices")
-        .and_then(|item| item.as_array())
-        .ok_or_else(|| "lsblk output missing blockdevices".to_string())?;
-
-    let mut candidates = Vec::new();
-    for disk in devices {
-        let disk_path = disk
-            .get("path")
-            .and_then(|v| v.as_str())
-            .map(str::to_string);
-        let Some(children) = disk.get("children").and_then(|item| item.as_array()) else {
-            continue;
-        };
-        for part in children {
-            let Some(path) = part.get("path").and_then(|item| item.as_str()) else {
-                continue;
-            };
-            let parent = part
-                .get("pkname")
-                .and_then(|v| v.as_str())
-                .map(|pk| format!("/dev/{pk}"))
-                .or_else(|| disk_path.clone());
-            candidates.push(EspCandidate {
-                path: path.to_string(),
-                partuuid: part
-                    .get("partuuid")
-                    .and_then(|v| v.as_str())
-                    .map(str::to_string),
-                parttype: part
-                    .get("parttype")
-                    .and_then(|v| v.as_str())
-                    .map(str::to_string),
-                fstype: part
-                    .get("fstype")
-                    .and_then(|v| v.as_str())
-                    .map(str::to_string),
-                parent_disk: parent,
-            });
-        }
-    }
-    select_integrated_esp(&candidates, expected, backing.as_deref())
 }
 
 fn boot_efi_mount(esp: &EspCandidate) -> Result<PathBuf, String> {
@@ -734,7 +849,13 @@ fn boot_efi_mount(esp: &EspCandidate) -> Result<PathBuf, String> {
     }
     fs::create_dir_all(&target).map_err(|err| err.to_string())?;
     let status = Command::new("mount")
-        .args(["-t", "vfat", "-o", "rw", &esp.path])
+        .args([
+            "-t",
+            "vfat",
+            "-o",
+            "rw,uid=0,gid=0,fmask=0177,dmask=0077",
+            &esp.path,
+        ])
         .arg(&target)
         .status()
         .map_err(|err| err.to_string())?;
@@ -769,9 +890,15 @@ fn same_block_device(a: &str, b: &str) -> bool {
 }
 
 fn read_handoff() -> (HandoffLoad, Option<PathBuf>) {
+    read_handoff_with(resolve_esp)
+}
+
+fn read_handoff_with(
+    resolve: impl Fn(&str) -> Result<EspCandidate, String>,
+) -> (HandoffLoad, Option<PathBuf>) {
     let mut mount = None;
     let mut load = read_integrated(read_efivar, native_cpu_arch(), |partuuid| {
-        let esp = resolve_esp(partuuid)?;
+        let esp = resolve(partuuid)?;
         let root = boot_efi_mount(&esp)?;
         let bytes = fs::read(root.join("EFI/sbm/handoff/current.json"))
             .map_err(|err| format!("could not read the EFI handoff: {err}"))?;
@@ -781,7 +908,7 @@ fn read_handoff() -> (HandoffLoad, Option<PathBuf>) {
     if !load.verified && read_efivar(BOOT_ESP_VARIABLE).is_none() {
         let cmdline = fs::read_to_string("/proc/cmdline").unwrap_or_default();
         if let Some(uuid) = cmdline_value(&cmdline, "sbm.esp_partuuid")
-            && let Ok(esp) = resolve_esp(&uuid)
+            && let Ok(esp) = resolve(&uuid)
         {
             // Legacy diagnostics may read an existing, identity-checked mount.
             let mounts = mount_table();
@@ -972,7 +1099,7 @@ fn set_ro_checked(dev: &str, ro: bool) -> Result<(), String> {
         return Err(format!("invalid block device path {dev}"));
     }
     let flag = if ro { "--setro" } else { "--setrw" };
-    let bin = first_existing(&["/usr/sbin/blockdev", "/usr/bin/blockdev"])
+    let bin = first_existing(&["/sbin/blockdev", "/usr/sbin/blockdev", "/usr/bin/blockdev"])
         .unwrap_or_else(|| "blockdev".into());
     let status = Command::new(bin)
         .args([flag, dev])
@@ -1138,13 +1265,51 @@ fn delayed_systemctl(args: &[&str]) {
     let args: Vec<String> = args.iter().map(|arg| (*arg).to_string()).collect();
     thread::spawn(move || {
         thread::sleep(Duration::from_millis(400));
-        let _ = Command::new(systemctl_bin()).args(&args).status();
+        if first_existing(&["/usr/bin/systemctl", "/usr/sbin/systemctl"]).is_some() {
+            let _ = Command::new(systemctl_bin()).args(&args).status();
+            return;
+        }
+        if let Some(sync_bin) = first_existing(&["/bin/sync", "/usr/bin/sync"]) {
+            let _ = Command::new(sync_bin).status();
+        }
+        match args.first().map(String::as_str) {
+            Some("reboot") => {
+                let bin = first_existing(&["/sbin/reboot", "/usr/sbin/reboot"])
+                    .unwrap_or_else(|| "reboot".into());
+                let _ = Command::new(bin).arg("-f").status();
+            }
+            Some("poweroff") => {
+                let bin = first_existing(&["/sbin/poweroff", "/usr/sbin/poweroff"])
+                    .unwrap_or_else(|| "poweroff".into());
+                let _ = Command::new(bin).arg("-f").status();
+            }
+            _ => {}
+        }
     });
 }
 
 fn systemctl_bin() -> String {
     first_existing(&["/usr/bin/systemctl", "/usr/sbin/systemctl"])
         .unwrap_or_else(|| "systemctl".into())
+}
+
+pub(crate) fn lsblk_bin() -> String {
+    first_existing(&["/bin/lsblk", "/usr/bin/lsblk"]).unwrap_or_else(|| "lsblk".into())
+}
+
+pub(crate) fn blkid_bin() -> String {
+    first_existing(&[
+        "/sbin/blkid",
+        "/usr/sbin/blkid",
+        "/bin/blkid",
+        "/usr/bin/blkid",
+    ])
+    .unwrap_or_else(|| "blkid".into())
+}
+
+pub(crate) fn ip_bin() -> String {
+    first_existing(&["/sbin/ip", "/usr/sbin/ip", "/bin/ip", "/usr/bin/ip"])
+        .unwrap_or_else(|| "ip".into())
 }
 
 fn toram_mode() -> String {
@@ -1204,6 +1369,18 @@ fn error(message: impl Into<String>, code: Option<SbmErrorCode>) -> Handled {
 }
 
 #[cfg(target_os = "linux")]
+fn root_peer(stream: &UnixStream) -> bool {
+    use std::os::fd::AsFd;
+    rustix::net::sockopt::get_socket_peercred(stream.as_fd())
+        .is_ok_and(|cred| cred.uid.as_raw() == 0)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn root_peer(_stream: &UnixStream) -> bool {
+    false
+}
+
+#[cfg(target_os = "linux")]
 fn peer_allowed(stream: &UnixStream) -> bool {
     // `UnixStream::peer_cred` is still unstable on Rust 1.100 (feature
     // `peer_credentials_unix_socket`). rustix reads `SO_PEERCRED` instead.
@@ -1222,6 +1399,19 @@ fn peer_allowed(_stream: &UnixStream) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ssh_indicator_only_matches_authenticated_session_processes() {
+        assert!(authenticated_ssh_title(b"sshd-session: root@notty\0"));
+        assert!(authenticated_ssh_title(b"sshd: operator@pts/0\0"));
+        assert!(!authenticated_ssh_title(
+            b"sshd: /usr/sbin/sshd [listener]\0"
+        ));
+        assert!(!authenticated_ssh_title(b"sshd-session: root [priv]\0"));
+        assert!(!authenticated_ssh_title(
+            b"sshd-session: unknown [preauth]\0"
+        ));
+    }
 
     #[test]
     fn gparted_ro_tracker_refcounts_concurrent_instances() {

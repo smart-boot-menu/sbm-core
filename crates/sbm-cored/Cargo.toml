@@ -8,10 +8,13 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
+hex.workspace = true
 sbm-protocol.workspace = true
 sbm-runtime = { path = "../sbm-runtime" }
 sbm-types.workspace = true
+serde.workspace = true
 serde_json.workspace = true
+sha2.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
 rustix = { version = "0.38.44", default-features = false, features = ["std", "net"] }

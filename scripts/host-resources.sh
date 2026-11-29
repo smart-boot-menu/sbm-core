@@ -29,21 +29,23 @@ host_cpu_count() {
     fi
 }
 
-# Leave 10 GiB for macOS on a 16 GiB machine. Never default above 4096.
+# Alpine minimal builds need < 1 GiB RAM (the old 4096 MiB cap was only for
+# Fedora mkosi/dnf). Keep default guest memory tight so macOS phys_footprint
+# stays well under ~2 GiB.
 default_guest_memory_mib() {
     local host reserve room
     host=$(host_memory_mib)
     if [ "$host" -ge 16384 ]; then
-        reserve=10240
+        reserve=12288
     else
         reserve=$((host / 2))
     fi
     room=$((host - reserve))
-    if [ "$room" -gt 4096 ]; then
-        room=4096
+    if [ "$room" -gt 1536 ]; then
+        room=1536
     fi
-    if [ "$room" -lt 2048 ]; then
-        room=2048
+    if [ "$room" -lt 1024 ]; then
+        room=1024
     fi
     echo "$room"
 }

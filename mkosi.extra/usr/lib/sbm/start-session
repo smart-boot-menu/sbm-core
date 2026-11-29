@@ -1,5 +1,7 @@
 #!/bin/sh
-# Graphical session for the sbm user. labwc stays up if the shell exits.
+# Graphical session for the sbm user. Automatically falls back from hardware
+# DRM/EGL to software pixman+tiny-skia if labwc fails on a bare-metal GPU, and
+# drops to a calm non-flashing headless status console if Wayland cannot start.
 set -eu
 export HOME=/var/lib/sbm
 export USER=sbm
@@ -8,6 +10,10 @@ export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/1000}"
 export XDG_SESSION_TYPE=wayland
 mkdir -p "$XDG_RUNTIME_DIR" /var/lib/sbm
 chmod 700 "$XDG_RUNTIME_DIR" || true
+
+LOG="$XDG_RUNTIME_DIR/labwc.log"
+: > "$LOG" 2>/dev/null || true
+
 # Allow wlroots software fallback when a GPU has no 3D acceleration (e.g.
 # virtio-gpu without virgl or simpledrm). Explicit software mode forces it.
 export WLR_RENDERER_ALLOW_SOFTWARE=1
@@ -25,24 +31,80 @@ for state in /run/sbm/boot-efi/EFI/sbm/state/renderer /efi/EFI/sbm/state/rendere
     fi
 done
 
+run_software_labwc() {
+    why="$1"
+    export WLR_RENDERER=pixman
+    export ICED_BACKEND=tiny-skia
+    export LIBGL_ALWAYS_SOFTWARE=1
+    export GALLIUM_DRIVER=llvmpipe
+    printf 'software (%s: pixman + tiny-skia)\n' "$why" > "$XDG_RUNTIME_DIR/sbm-renderer"
+    echo "sbm-session: starting labwc in software mode (${why})" >> "$LOG"
+    set +e
+    /usr/bin/labwc >> "$LOG" 2>&1
+    sw_status=$?
+    set -e
+    echo "sbm-session: software labwc exited with status=${sw_status}" >> "$LOG"
+    return "$sw_status"
+}
+
+status=0
 if [ "$software" -eq 1 ]; then
-    export WLR_RENDERER=pixman
-    export ICED_BACKEND=tiny-skia
-    export LIBGL_ALWAYS_SOFTWARE=1
-    export GALLIUM_DRIVER=llvmpipe
-    printf 'software (%s: pixman + tiny-skia)\n' "$reason" > "$XDG_RUNTIME_DIR/sbm-renderer"
+    set +e
+    run_software_labwc "$reason"
+    status=$?
+    set -e
 elif [ ! -e /dev/dri/renderD128 ]; then
-    export WLR_RENDERER=pixman
-    export ICED_BACKEND=tiny-skia
-    export LIBGL_ALWAYS_SOFTWARE=1
-    export GALLIUM_DRIVER=llvmpipe
-    printf 'software (no DRM render node: pixman + tiny-skia)\n' > "$XDG_RUNTIME_DIR/sbm-renderer"
+    set +e
+    run_software_labwc "no DRM render node"
+    status=$?
+    set -e
 else
     printf 'auto (DRM render node present)\n' > "$XDG_RUNTIME_DIR/sbm-renderer"
+    echo "sbm-session: starting labwc in auto hardware mode" >> "$LOG"
+    set +e
+    /usr/bin/labwc >> "$LOG" 2>&1
+    status=$?
+    set -e
+    echo "sbm-session: auto labwc exited with status=${status}" >> "$LOG"
+    if [ "$status" -ne 0 ]; then
+        echo "sbm-session: hardware DRM/EGL failed (status=${status}); retrying with software pixman+tiny-skia" >> "$LOG"
+        set +e
+        run_software_labwc "hw-fallback"
+        status=$?
+        set -e
+    fi
 fi
 
-set +e
-/usr/bin/labwc
-status=$?
-echo "sbm-session: labwc exited with status=${status}" >&2
-exit "$status"
+if [ "$status" -eq 0 ]; then
+    exit 0
+fi
+
+# Never flash-loop tty1 if Wayland cannot start on this GPU: show a calm,
+# readable headless status screen while SSH + :7483 LAN OTA stay online.
+echo "sbm-session: entering headless fallback console (labwc status=${status})" >&2
+printf '\033[2J\033[H' > /dev/tty1 2>/dev/null || true
+while true; do
+    {
+        printf '\033[H'
+        echo "=================================================================="
+        echo "  Smart Boot Manager Core (Headless Recovery Fallback Console)"
+        echo "=================================================================="
+        ver=$(grep '^SBM_VERSION=' /usr/lib/sbm/release 2>/dev/null | cut -d= -f2 || echo "unknown")
+        host=$(hostname 2>/dev/null || echo "sbm-recovery")
+        echo "  Version:  ${ver}  |  Kernel: $(uname -r)"
+        echo "  Host:     ${host}.local"
+        echo "  SSH/OTA:  ssh root@${host}.local  |  API :7483"
+        echo "------------------------------------------------------------------"
+        echo "  Network Interfaces:"
+        ip -br -4 addr 2>/dev/null | sed 's/^/    /' || true
+        echo "  Wi-Fi Stations:"
+        iwctl station list 2>/dev/null | sed 's/^/    /' || true
+        echo "------------------------------------------------------------------"
+        echo "  Wayland/labwc exit status=${status} (last log lines):"
+        tail -n 12 "$LOG" 2>/dev/null | sed 's/^/    /' || true
+        echo "=================================================================="
+        echo "  SSH & LAN OTA remain active. Log saved to EFI/SBM/logs/core-boot.log"
+        printf '\033[J'
+    } > /dev/tty1 2>/dev/null || true
+    sleep 5
+done

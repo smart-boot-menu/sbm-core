@@ -14,19 +14,21 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use sbm_protocol::BootSuccessReport;
+use sbm_protocol::{BootSuccessReport, ComponentStatus, RuntimeComponentState, negotiate_protocol};
 use sbm_runtime::discover::{backing_disk, infer_installed_os, parse_lsblk};
 use sbm_runtime::handoff::{
     EspCandidate, load_handoff, read_integrated, select_integrated_esp, write_esp_record,
 };
 use sbm_runtime::hostinfo::{parse_ip_addr, parse_meminfo};
 use sbm_runtime::ipc::{
-    ClientRequest, ClientResponse, HardwareInfo, LaunchTool, PowerAction, SystemSnapshot,
-    ToolReport, empty_snapshot, tool_catalog,
+    ClientRequest, ClientResponse, HardwareInfo, IPC_PROTOCOL_MAX, IPC_PROTOCOL_MIN, LaunchTool,
+    PowerAction, SystemSnapshot, ToolReport, empty_snapshot, tool_catalog,
 };
 use sbm_runtime::plan::validate_plan;
 use sbm_runtime::{HandoffLoad, SLOT_A_TARGET_ID, TORAM_AUTO_MEMTOTAL_KIB};
-use sbm_types::{BootTargetId, ComponentKind, CpuArch, SCHEMA_VERSION_V1, SbmErrorCode};
+use sbm_types::{
+    BootTargetId, ComponentId, ComponentKind, CpuArch, SCHEMA_VERSION_V1, SbmErrorCode,
+};
 use serde::Deserialize;
 
 pub const HANDOFF_PATH: &str = "esp/EFI/sbm/handoff/current.json";
@@ -231,6 +233,7 @@ impl Session {
         snap.renderer = "SIMULATED: native desktop window".into();
         snap.remote_enabled = false;
         snap.remote_detail = "SIMULATED: remote access is not available in native preview".into();
+        snap.components = simulated_components();
         snap
     }
 
@@ -251,6 +254,54 @@ impl Session {
             ClientRequest::Snapshot => (
                 ClientResponse::Snapshot {
                     snapshot: Box::new(self.snapshot()),
+                },
+                None,
+            ),
+            ClientRequest::Hello {
+                protocol_min,
+                protocol_max,
+            } => (
+                match negotiate_protocol(
+                    protocol_min,
+                    protocol_max,
+                    IPC_PROTOCOL_MIN,
+                    IPC_PROTOCOL_MAX,
+                ) {
+                    Ok(_) => ClientResponse::Hello {
+                        protocol_min: IPC_PROTOCOL_MIN,
+                        protocol_max: IPC_PROTOCOL_MAX,
+                        features: vec!["components".into()],
+                    },
+                    Err(code) => ClientResponse::Error {
+                        message: "Incompatible simulated IPC protocol version".into(),
+                        code: Some(code),
+                    },
+                },
+                None,
+            ),
+            ClientRequest::GetComponents => (
+                ClientResponse::Components {
+                    state: Box::new(RuntimeComponentState {
+                        schema_version: SCHEMA_VERSION_V1.into(),
+                        base_abi: 1,
+                        production_trust: true,
+                        boot_esp_resolved: false,
+                        components: simulated_components(),
+                    }),
+                },
+                None,
+            ),
+            ClientRequest::ResetComponents { .. }
+            | ClientRequest::SetAppearance { .. }
+            | ClientRequest::WifiScan
+            | ClientRequest::WifiConnect { .. }
+            | ClientRequest::InstallDesktop
+            | ClientRequest::SetFbconBound { .. }
+            | ClientRequest::EnrollDevKey { .. }
+            | ClientRequest::RevokeDevKey { .. } => (
+                ClientResponse::Error {
+                    message: "SIMULATED: this operation requires a Recovery Linux session".into(),
+                    code: None,
                 },
                 None,
             ),
@@ -378,6 +429,13 @@ fn simulated_tools() -> Vec<ToolReport> {
             present: false,
             detail: "SIMULATED: not probed".to_string(),
         })
+        .collect()
+}
+
+fn simulated_components() -> Vec<ComponentStatus> {
+    ComponentId::LINUX
+        .into_iter()
+        .map(|id| ComponentStatus::base(id, Some("Native preview")))
         .collect()
 }
 

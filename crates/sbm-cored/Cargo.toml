@@ -8,16 +8,22 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
+rustix = { version = "1.1", default-features = false, features = ["std", "fs"] }
 hex.workspace = true
+sbm-component-boot = { path = "../sbm-component-boot" }
 sbm-protocol.workspace = true
 sbm-runtime = { path = "../sbm-runtime" }
 sbm-types.workspace = true
+sbm-verify.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
-rustix = { version = "0.38.44", default-features = false, features = ["std", "net"] }
+rustix = { version = "1.1", default-features = false, features = ["std", "net", "fs", "mount", "process", "system", "termios"] }
+
+[dev-dependencies]
+sbm-verify = { workspace = true, features = ["sign"] }
 
 [[bin]]
 name = "sbm-cored"

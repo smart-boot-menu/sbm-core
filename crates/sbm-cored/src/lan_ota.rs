@@ -18,7 +18,7 @@ use std::net::{TcpListener, TcpStream};
 use std::os::unix::fs::{PermissionsExt, chown};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::thread;
 use std::time::Duration;
@@ -31,10 +31,11 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
 const DEFAULT_API_PORT: u16 = 7483;
-const MAX_UEFI_OTA_BYTES: usize = 16 * 1024 * 1024;
-const MAX_BUNDLE_OTA_BYTES: usize = 16 * 1024 * 1024;
-const MAX_CORE_OTA_BYTES: u64 = 192 * 1024 * 1024;
-
+const HTTP_LINE_CAP: usize = 8 * 1024;
+const HTTP_CONNECTION_CAP: usize = 16;
+static HTTP_CONNECTIONS: AtomicUsize = AtomicUsize::new(0);
+static LAN_PROVISIONING: Mutex<()> = Mutex::new(());
+static PREBOUND: Mutex<Option<TcpListener>> = Mutex::new(None);
 static LAN_REVOKED: AtomicBool = AtomicBool::new(false);
 static LAN_STATE: OnceLock<Mutex<LanRuntimeStatus>> = OnceLock::new();
 
@@ -45,10 +46,26 @@ pub struct LanRuntimeStatus {
     pub hostname: String,
     pub api_port: u16,
     pub ssh_enabled: bool,
+    pub ssh_max_sessions: u32,
     #[serde(skip)]
     ssh_host_fingerprint: Option<String>,
+    #[serde(skip)]
+    ssh_authorized_keys_count: u32,
+    #[serde(skip)]
+    ssh_key_comments: HashMap<String, String>,
+    #[serde(skip)]
+    allow_root_ssh: bool,
     pub ota_enabled: bool,
     pub last_ota_note: Option<String>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub(crate) struct SshRuntimeInfo {
+    pub provisioned: bool,
+    pub max_sessions: u32,
+    pub allowed_users: Vec<String>,
+    pub authorized_keys: u32,
+    pub key_comments: HashMap<String, String>,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -84,12 +101,20 @@ pub struct RemoteProvisionConfig {
     pub ssh_host_key_persistent: bool,
     #[serde(default)]
     pub ssh_authorized_keys: Vec<String>,
+    #[serde(default = "default_ssh_max_sessions")]
+    pub ssh_max_sessions: u32,
+    #[serde(default)]
+    pub allow_root_ssh: bool,
     #[serde(default = "default_true")]
     pub ota_enabled: bool,
 }
 
 fn default_true() -> bool {
     true
+}
+
+fn default_ssh_max_sessions() -> u32 {
+    crate::ssh_monitor::DEFAULT_SSH_MAX_SESSIONS
 }
 
 fn default_hostname() -> String {
@@ -112,7 +137,7 @@ pub fn current_status() -> LanRuntimeStatus {
 }
 
 pub fn ssh_host_fingerprint() -> Option<String> {
-    if LAN_REVOKED.load(Ordering::SeqCst) {
+    if lan_revoked() {
         return None;
     }
     state_lock()
@@ -122,8 +147,29 @@ pub fn ssh_host_fingerprint() -> Option<String> {
         .clone()
 }
 
+pub(crate) fn ssh_runtime_info() -> SshRuntimeInfo {
+    if lan_revoked() {
+        return SshRuntimeInfo::default();
+    }
+    let guard = state_lock().lock().unwrap_or_else(|p| p.into_inner());
+    let mut allowed_users = Vec::new();
+    if guard.ssh_enabled {
+        allowed_users.push("sbm".to_owned());
+        if guard.allow_root_ssh {
+            allowed_users.push("root".to_owned());
+        }
+    }
+    SshRuntimeInfo {
+        provisioned: guard.ssh_enabled,
+        max_sessions: guard.ssh_max_sessions,
+        allowed_users,
+        authorized_keys: guard.ssh_authorized_keys_count,
+        key_comments: guard.ssh_key_comments.clone(),
+    }
+}
+
 pub fn summary_line() -> Option<String> {
-    if LAN_REVOKED.load(Ordering::SeqCst) {
+    if lan_revoked() {
         return None;
     }
     let st = current_status();
@@ -149,21 +195,39 @@ pub fn summary_line() -> Option<String> {
 /// Revoke all LAN remote listeners and credentials immediately.
 pub fn revoke_all() {
     LAN_REVOKED.store(true, Ordering::SeqCst);
+    let _provisioning = LAN_PROVISIONING.lock().unwrap_or_else(|p| p.into_inner());
+    let layout = crate::layout();
+    if let Err(err) = sbm_component_boot::fsutil::write_atomic(&layout.lan_revoked(), b"1\n", 0o600)
+    {
+        crate::kmsg(&format!("SBM_LAN_REVOKE_MARKER_ERROR {err}"));
+    }
+    let _ = fs::remove_file(layout.lan_active());
+    PREBOUND.lock().unwrap_or_else(|p| p.into_inner()).take();
     let systemctl = crate::systemctl_bin();
     let _ = Command::new(&systemctl)
         .args(["stop", "sbm-wayvnc.service"])
         .status();
-    let _ = Command::new(&systemctl)
-        .args(["stop", "sshd.service"])
-        .status();
+    if crate::first_existing(&["/usr/bin/systemctl", "/usr/sbin/systemctl"]).is_some() {
+        let _ = Command::new(&systemctl)
+            .args(["stop", "sshd.service"])
+            .status();
+    } else if let Some(pkill) =
+        crate::first_existing(&["/usr/bin/pkill", "/bin/pkill", "/sbin/killall"])
+    {
+        let _ = Command::new(pkill).args(["sshd"]).status();
+    }
     let _ = fs::remove_file("/var/lib/sbm/remote.authorized");
     let _ = fs::remove_file("/etc/ssh/sshd_config.d/00-sbm-lan.conf");
     let _ = fs::remove_file("/root/.ssh/authorized_keys");
     let _ = fs::remove_file("/var/lib/sbm/.ssh/authorized_keys");
+    crate::ssh_monitor::clear_ssh_state();
     let mut guard = state_lock().lock().unwrap_or_else(|p| p.into_inner());
     guard.lan_active = false;
     guard.ssh_enabled = false;
+    guard.ssh_max_sessions = 0;
     guard.ssh_host_fingerprint = None;
+    guard.ssh_authorized_keys_count = 0;
+    guard.ssh_key_comments.clear();
     guard.ota_enabled = false;
     crate::kmsg("SBM_REMOTE_REVOKED all LAN remote services stopped");
 }
@@ -171,13 +235,15 @@ pub fn revoke_all() {
 /// Spawn background provisioning on `sbm-cored` startup so boot latency is
 /// never impacted by network or ESP probing.
 pub fn spawn_boot_provisioning() {
-    thread::spawn(|| {
+    let prebound = PREBOUND.lock().unwrap_or_else(|p| p.into_inner()).take();
+    thread::spawn(move || {
         let Some(esp_root) = locate_boot_esp_rw(Duration::from_secs(20)) else {
             crate::kmsg("SBM_PROVISION esp=not-found");
             return;
         };
         crate::kmsg(&format!("SBM_PROVISION esp={}", esp_root.display()));
-        spawn_persistent_boot_logger(esp_root.clone());
+        crate::seed_runtime_appearance();
+        spawn_persistent_boot_logger();
 
         if let Some(wifi_path) =
             find_esp_file(&esp_root, &["EFI/SBM/wifi.json", "EFI/sbm/wifi.json"])
@@ -191,6 +257,9 @@ pub fn spawn_boot_provisioning() {
                 Err(err) => crate::kmsg(&format!("SBM_WIFI_PROVISION_ERROR err={err}")),
             }
         }
+        if lan_revoked() {
+            return;
+        }
         if let Some(remote_path) =
             find_esp_file(&esp_root, &["EFI/SBM/remote.json", "EFI/sbm/remote.json"])
         {
@@ -199,7 +268,7 @@ pub fn spawn_boot_provisioning() {
                 .and_then(|text| {
                     serde_json::from_str::<RemoteProvisionConfig>(&text).map_err(|e| e.to_string())
                 }) {
-                Ok(cfg) if cfg.lan_enabled => activate_lan_remote(cfg, &esp_root),
+                Ok(cfg) if cfg.lan_enabled => activate_lan_remote(cfg, &esp_root, prebound),
                 Ok(_) => crate::kmsg("SBM_REMOTE_PROVISION lan_enabled=false"),
                 Err(err) => crate::kmsg(&format!("SBM_REMOTE_PROVISION_ERROR err={err}")),
             }
@@ -214,15 +283,6 @@ fn locate_boot_esp_rw(timeout: Duration) -> Option<PathBuf> {
             && let Ok(root) = crate::boot_efi_mount(&esp)
         {
             return Some(root);
-        }
-        for fallback in ["/efi", "/run/sbm/boot-efi", "/boot"] {
-            let p = Path::new(fallback);
-            if p.join("EFI").is_dir() || p.join("efi").is_dir() {
-                return Some(p.to_path_buf());
-            }
-        }
-        if let Some(mounted) = try_mount_sbm_labeled_esp() {
-            return Some(mounted);
         }
         if std::time::Instant::now() >= deadline {
             return None;
@@ -348,7 +408,11 @@ pub fn sanitize_hostname(raw: &str) -> String {
     }
 }
 
-fn activate_lan_remote(cfg: RemoteProvisionConfig, esp_root: &Path) {
+fn activate_lan_remote(cfg: RemoteProvisionConfig, esp_root: &Path, prebound: Option<TcpListener>) {
+    let _provisioning = LAN_PROVISIONING.lock().unwrap_or_else(|p| p.into_inner());
+    if lan_revoked() {
+        return;
+    }
     let token_hash = cfg.auth_token_sha256.trim().to_ascii_lowercase();
     if token_hash.len() != 64 || !token_hash.bytes().all(|b| b.is_ascii_hexdigit()) {
         crate::kmsg("SBM_REMOTE_PROVISION_ERROR invalid auth_token_sha256");
@@ -371,6 +435,10 @@ fn activate_lan_remote(cfg: RemoteProvisionConfig, esp_root: &Path) {
     }
 
     let mut ssh_active = false;
+    let mut ssh_key_count = 0u32;
+    let mut ssh_key_comments = HashMap::new();
+    let ssh_max_sessions = cfg.ssh_max_sessions;
+    let allow_root_ssh = cfg.allow_root_ssh && !crate::production_trust();
     if cfg.ssh_enabled {
         let valid_keys: Vec<String> = cfg
             .ssh_authorized_keys
@@ -380,8 +448,24 @@ fn activate_lan_remote(cfg: RemoteProvisionConfig, esp_root: &Path) {
             .map(ToOwned::to_owned)
             .collect();
         if !valid_keys.is_empty() {
-            match configure_lan_sshd(&valid_keys, esp_root, cfg.ssh_host_key_persistent) {
-                Ok(()) => ssh_active = true,
+            for key in &valid_keys {
+                if let Some((fp, Some(comment))) =
+                    crate::ssh_monitor::parse_authorized_key_fingerprint(key)
+                {
+                    ssh_key_comments.insert(fp, comment);
+                }
+            }
+            match configure_lan_sshd(
+                &valid_keys,
+                esp_root,
+                cfg.ssh_host_key_persistent,
+                ssh_max_sessions,
+                allow_root_ssh,
+            ) {
+                Ok(()) => {
+                    ssh_active = true;
+                    ssh_key_count = valid_keys.len() as u32;
+                }
                 Err(err) => {
                     crate::kmsg(&format!("SBM_SSH_PROVISION_ERROR {err}"));
                     eprintln!("SSH provisioning failed. {err}");
@@ -395,6 +479,10 @@ fn activate_lan_remote(cfg: RemoteProvisionConfig, esp_root: &Path) {
         None
     };
 
+    if lan_revoked() {
+        return;
+    }
+    let _ = sbm_component_boot::fsutil::write_atomic(&crate::layout().lan_active(), b"1\n", 0o600);
     let api_port = if cfg.api_port == 0 {
         DEFAULT_API_PORT
     } else {
@@ -406,7 +494,11 @@ fn activate_lan_remote(cfg: RemoteProvisionConfig, esp_root: &Path) {
         guard.hostname = hostname.clone();
         guard.api_port = api_port;
         guard.ssh_enabled = ssh_active;
+        guard.ssh_max_sessions = if ssh_active { ssh_max_sessions } else { 0 };
         guard.ssh_host_fingerprint = ssh_host_fingerprint;
+        guard.ssh_authorized_keys_count = ssh_key_count;
+        guard.ssh_key_comments = ssh_key_comments;
+        guard.allow_root_ssh = allow_root_ssh;
         guard.ota_enabled = cfg.ota_enabled;
     }
 
@@ -417,7 +509,7 @@ fn activate_lan_remote(cfg: RemoteProvisionConfig, esp_root: &Path) {
 
     let ota_enabled = cfg.ota_enabled;
     thread::spawn(move || {
-        serve_http_api(api_port, token_hash, ota_enabled);
+        serve_http_api(api_port, token_hash, ota_enabled, prebound);
     });
 }
 
@@ -466,27 +558,57 @@ fn parse_ssh_host_fingerprint(output: &str) -> Option<&str> {
     .then_some(fingerprint)
 }
 
-fn configure_lan_sshd(keys: &[String], esp_root: &Path, persistent: bool) -> Result<(), String> {
+fn render_lan_sshd_dropin(max_sessions: u32, gate_bin: Option<&str>, allow_root: bool) -> String {
+    let mut conf = String::from(
+        "PubkeyAuthentication yes\nPasswordAuthentication no\nKbdInteractiveAuthentication no\nPidFile /run/sshd.pid\n",
+    );
+    if allow_root {
+        conf.push_str("PermitRootLogin prohibit-password\nAllowUsers sbm root\n");
+    } else {
+        conf.push_str("PermitRootLogin no\nAllowUsers sbm\n");
+    }
+    if max_sessions > 0 {
+        conf.push_str(&format!("MaxSessions {max_sessions}\n"));
+    }
+    if let Some(bin) = gate_bin {
+        conf.push_str(&format!("ForceCommand {bin} ssh-gate\n"));
+    }
+    conf
+}
+
+fn configure_lan_sshd(
+    keys: &[String],
+    esp_root: &Path,
+    persistent: bool,
+    max_sessions: u32,
+    allow_root: bool,
+) -> Result<(), String> {
+    use sbm_component_boot::fsutil::{remove_if_exists, write_atomic};
+
     let joined = format!("{}\n", keys.join("\n"));
     let root_ssh = Path::new("/root/.ssh");
-    fs::create_dir_all(root_ssh).map_err(|e| e.to_string())?;
-    let _ = fs::set_permissions(root_ssh, fs::Permissions::from_mode(0o700));
     let root_auth = root_ssh.join("authorized_keys");
-    fs::write(&root_auth, &joined).map_err(|e| e.to_string())?;
-    let _ = fs::set_permissions(&root_auth, fs::Permissions::from_mode(0o600));
+    if allow_root {
+        fs::create_dir_all(root_ssh).map_err(|e| e.to_string())?;
+        fs::set_permissions(root_ssh, fs::Permissions::from_mode(0o700))
+            .map_err(|e| e.to_string())?;
+        write_atomic(&root_auth, joined.as_bytes(), 0o600).map_err(|e| e.to_string())?;
+    } else {
+        remove_if_exists(&root_auth).map_err(|e| e.to_string())?;
+    }
 
     let sbm_ssh = Path::new("/var/lib/sbm/.ssh");
     fs::create_dir_all(sbm_ssh).map_err(|e| e.to_string())?;
     let _ = fs::set_permissions(sbm_ssh, fs::Permissions::from_mode(0o700));
     let sbm_auth = sbm_ssh.join("authorized_keys");
-    fs::write(&sbm_auth, &joined).map_err(|e| e.to_string())?;
-    let _ = fs::set_permissions(&sbm_auth, fs::Permissions::from_mode(0o600));
+    write_atomic(&sbm_auth, joined.as_bytes(), 0o600).map_err(|e| e.to_string())?;
     if let Some(gid) = crate::group_gid("sbm") {
         let _ = chown(sbm_ssh, Some(1000), Some(gid));
         let _ = chown(&sbm_auth, Some(1000), Some(gid));
     }
 
-    if persistent {
+    if persistent && !Path::new("/etc/ssh/ssh_host_ed25519_key").is_file() {
+        let _guard = crate::esp_lock()?;
         install_persistent_host_key(esp_root)?;
     } else if !Path::new("/etc/ssh/ssh_host_ed25519_key").exists()
         && let Some(keygen) = crate::first_existing(&["/usr/bin/ssh-keygen"])
@@ -496,40 +618,65 @@ fn configure_lan_sshd(keys: &[String], esp_root: &Path, persistent: bool) -> Res
 
     let dropin_dir = Path::new("/etc/ssh/sshd_config.d");
     fs::create_dir_all(dropin_dir).map_err(|e| e.to_string())?;
-    // Lexicographically precedes `sbm.conf` so `PermitRootLogin prohibit-password`
-    // takes effect ONLY when explicitly provisioned by `EFI/SBM/remote.json`.
+    let sbm_gid = crate::group_gid("sbm");
+    if let Err(err) = crate::ssh_monitor::init_ssh_state_dir(max_sessions, sbm_gid) {
+        crate::kmsg(&format!("SBM_SSH_STATE_DIR_WARN {err}"));
+    }
+    let gate_bin = crate::first_existing(&["/usr/bin/sbm-ctl", "/usr/local/bin/sbm-ctl"]);
     let dropin = dropin_dir.join("00-sbm-lan.conf");
-    fs::write(
-        &dropin,
-        "PubkeyAuthentication yes\nPasswordAuthentication no\nKbdInteractiveAuthentication no\nPermitRootLogin prohibit-password\nAllowUsers root sbm\n",
-    )
-    .map_err(|e| e.to_string())?;
+    let desired = render_lan_sshd_dropin(max_sessions, gate_bin.as_deref(), allow_root);
+    let mut hasher = Sha256::new();
+    hasher.update(fs::read("/etc/ssh/sshd_config").map_err(|e| e.to_string())?);
+    hasher.update(desired.as_bytes());
+    hasher.update(joined.as_bytes());
+    let fingerprint = hex::encode(hasher.finalize());
+    let saved = Path::new("/run/sbm/sshd-config.sha256");
+    let pid = fs::read_to_string("/run/sshd.pid")
+        .ok()
+        .and_then(|s| s.trim().parse::<i32>().ok())
+        .filter(|pid| *pid > 1)
+        .filter(|pid| {
+            fs::read_link(format!("/proc/{pid}/exe"))
+                .is_ok_and(|exe| exe.file_name().is_some_and(|name| name == "sshd"))
+        });
+    if pid.is_some() && fs::read_to_string(saved).as_deref().ok() == Some(fingerprint.as_str()) {
+        return Ok(());
+    }
+    write_atomic(&dropin, desired.as_bytes(), 0o644).map_err(|e| e.to_string())?;
 
+    #[cfg(target_os = "linux")]
+    if let Some(pid) = pid.and_then(rustix::process::Pid::from_raw) {
+        rustix::process::kill_process(pid, rustix::process::Signal::HUP)
+            .map_err(|e| format!("Reload sshd: {e}"))?;
+        return write_atomic(saved, fingerprint.as_bytes(), 0o600).map_err(|e| e.to_string());
+    }
     if crate::first_existing(&["/usr/bin/systemctl", "/usr/sbin/systemctl"]).is_some() {
         let status = Command::new(crate::systemctl_bin())
-            .args(["restart", "sshd.service"])
+            .args(["reload-or-restart", "sshd.service"])
             .status()
             .map_err(|e| e.to_string())?;
         if !status.success() {
             return Err(format!("sshd exited with {status}"));
         }
-        return Ok(());
+        return write_atomic(saved, fingerprint.as_bytes(), 0o600).map_err(|e| e.to_string());
     }
     let _ = fs::create_dir_all("/var/empty");
     let _ = fs::create_dir_all("/run/sshd");
-    if let Some(pkill) = crate::first_existing(&["/usr/bin/pkill", "/bin/pkill", "/sbin/killall"]) {
-        let _ = Command::new(pkill).args(["sshd"]).status();
-    }
     let sshd_bin = crate::first_existing(&["/usr/sbin/sshd", "/sbin/sshd"])
         .ok_or_else(|| "sshd binary not found".to_string())?;
     let status = Command::new(sshd_bin)
-        .args(["-f", "/etc/ssh/sshd_config"])
+        .args([
+            "-f",
+            "/etc/ssh/sshd_config",
+            "-E",
+            crate::ssh_monitor::SSHD_LOG_PATH,
+        ])
         .status()
         .map_err(|e| e.to_string())?;
     if !status.success() {
         return Err(format!("sshd exited with {status}"));
     }
-    Ok(())
+    write_atomic(saved, fingerprint.as_bytes(), 0o600).map_err(|e| e.to_string())
 }
 
 fn install_persistent_host_key(esp_root: &Path) -> Result<(), String> {
@@ -600,9 +747,131 @@ pub fn verify_bearer_token(header_val: Option<&str>, expected_sha256_hex: &str) 
     verify_raw_token(token, expected_sha256_hex)
 }
 
-fn serve_http_api(port: u16, expected_token_sha256: String, ota_enabled: bool) {
+pub(crate) fn lan_revoked() -> bool {
+    LAN_REVOKED.load(Ordering::SeqCst) || crate::layout().lan_revoked().exists()
+}
+
+pub(crate) fn prebind_api_listener() {
+    if !lan_revoked() && crate::layout().lan_active().exists() {
+        match TcpListener::bind(("0.0.0.0", DEFAULT_API_PORT)) {
+            Ok(listener) => *PREBOUND.lock().unwrap_or_else(|p| p.into_inner()) = Some(listener),
+            Err(err) => crate::kmsg(&format!("SBM_LAN_API_PREBIND_ERROR {err}")),
+        }
+    }
+}
+
+struct ConnectionSlot;
+
+impl ConnectionSlot {
+    fn acquire() -> Option<Self> {
+        HTTP_CONNECTIONS
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |count| {
+                (count < HTTP_CONNECTION_CAP).then_some(count + 1)
+            })
+            .ok()?;
+        Some(Self)
+    }
+}
+
+impl Drop for ConnectionSlot {
+    fn drop(&mut self) {
+        HTTP_CONNECTIONS.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+type HttpHead = (String, HashMap<String, String>, u64);
+type HttpHeadError = (u16, &'static str, &'static str);
+
+fn http_line(reader: &mut impl BufRead) -> Result<String, HttpHeadError> {
+    let mut line = String::new();
+    reader
+        .take((HTTP_LINE_CAP + 1) as u64)
+        .read_line(&mut line)
+        .map_err(|_| (400, "invalid_schema", "Could not read HTTP line"))?;
+    if line.len() > HTTP_LINE_CAP || !line.ends_with("\r\n") {
+        return Err((
+            400,
+            "invalid_schema",
+            "HTTP line exceeds limit or has invalid framing",
+        ));
+    }
+    line.truncate(line.len() - 2);
+    Ok(line)
+}
+
+fn read_http_head(reader: &mut impl BufRead) -> Result<HttpHead, HttpHeadError> {
+    let request = http_line(reader)?;
+    let mut parts = request.split(' ');
+    let method = parts.next().unwrap_or_default();
+    if !matches!(method, "GET" | "POST")
+        || !parts.next().is_some_and(|target| target.starts_with('/'))
+        || !matches!(parts.next(), Some("HTTP/1.0" | "HTTP/1.1"))
+        || parts.next().is_some()
+    {
+        return Err((400, "invalid_schema", "Malformed HTTP request line"));
+    }
+
+    let mut headers = HashMap::new();
+    let mut content_length = None;
+    for _ in 0..=64 {
+        let line = http_line(reader)?;
+        if line.is_empty() {
+            if method == "POST" && content_length.is_none() {
+                return Err((
+                    411,
+                    "content_length_required",
+                    "POST requires Content-Length",
+                ));
+            }
+            return Ok((request, headers, content_length.unwrap_or_default()));
+        }
+        let Some((name, value)) = line.split_once(':') else {
+            return Err((400, "invalid_schema", "Malformed HTTP header"));
+        };
+        if name.is_empty()
+            || !name
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+        {
+            return Err((400, "invalid_schema", "Malformed HTTP header name"));
+        }
+        let name = name.to_ascii_lowercase();
+        let value = value.trim();
+        match name.as_str() {
+            "transfer-encoding" => {
+                return Err((400, "invalid_schema", "Transfer-Encoding is unsupported"));
+            }
+            "content-length" => {
+                if content_length.is_some()
+                    || value.is_empty()
+                    || !value.bytes().all(|b| b.is_ascii_digit())
+                {
+                    return Err((400, "invalid_schema", "Invalid or duplicate Content-Length"));
+                }
+                content_length = Some(
+                    value
+                        .parse()
+                        .map_err(|_| (400, "invalid_schema", "Invalid Content-Length"))?,
+                );
+            }
+            _ => {}
+        }
+        headers.insert(name, value.to_owned());
+    }
+    Err((400, "invalid_schema", "Too many HTTP headers"))
+}
+
+fn serve_http_api(
+    port: u16,
+    expected_token_sha256: String,
+    ota_enabled: bool,
+    prebound: Option<TcpListener>,
+) {
     let bind_addr = format!("0.0.0.0:{port}");
-    let listener = match TcpListener::bind(&bind_addr) {
+    let listener = match prebound
+        .filter(|_| port == DEFAULT_API_PORT)
+        .map_or_else(|| TcpListener::bind(&bind_addr), Ok)
+    {
         Ok(l) => l,
         Err(err) => {
             crate::kmsg(&format!(
@@ -612,14 +881,18 @@ fn serve_http_api(port: u16, expected_token_sha256: String, ota_enabled: bool) {
         }
     };
     for incoming in listener.incoming() {
-        if LAN_REVOKED.load(Ordering::SeqCst) {
+        if lan_revoked() {
             break;
         }
         let Ok(stream) = incoming else {
             continue;
         };
+        let Some(slot) = ConnectionSlot::acquire() else {
+            continue;
+        };
         let token_hash = expected_token_sha256.clone();
         thread::spawn(move || {
+            let _slot = slot;
             let _ = stream.set_read_timeout(Some(Duration::from_secs(60)));
             let _ = stream.set_write_timeout(Some(Duration::from_secs(30)));
             handle_http_connection(stream, &token_hash, ota_enabled);
@@ -633,41 +906,23 @@ fn handle_http_connection(stream: TcpStream, expected_token_sha256: &str, ota_en
         Err(_) => return,
     };
     let mut reader = BufReader::new(stream);
-    let mut request_line = String::new();
-    if reader.read_line(&mut request_line).unwrap_or(0) == 0 {
-        return;
-    }
-    let parts: Vec<&str> = request_line.split_whitespace().collect();
-    if parts.len() < 2 {
-        write_json_response(
-            &mut write_stream,
-            400,
-            &json!({"error": "malformed request"}),
-        );
-        return;
-    }
-    let method = parts[0];
-    let raw_target = parts[1];
-    let (path, query) = raw_target
-        .split_once('?')
-        .map_or((raw_target, ""), |(p, q)| (p, q));
+    let (request, headers, content_length) = match read_http_head(&mut reader) {
+        Ok(head) => head,
+        Err((status, code, error)) => {
+            write_json_response(
+                &mut write_stream,
+                status,
+                &json!({"code": code, "error": error}),
+            );
+            return;
+        }
+    };
+    let mut parts = request.split(' ');
+    let method = parts.next().unwrap_or_default();
+    let raw_target = parts.next().unwrap_or_default();
+    let (path, query) = raw_target.split_once('?').unwrap_or((raw_target, ""));
 
-    let mut headers: HashMap<String, String> = HashMap::new();
-    for _ in 0..64 {
-        let mut line = String::new();
-        if reader.read_line(&mut line).unwrap_or(0) == 0 {
-            break;
-        }
-        let trimmed = line.trim_end_matches(['\r', '\n']);
-        if trimmed.is_empty() {
-            break;
-        }
-        if let Some((k, v)) = trimmed.split_once(':') {
-            headers.insert(k.trim().to_ascii_lowercase(), v.trim().to_string());
-        }
-    }
-
-    if LAN_REVOKED.load(Ordering::SeqCst) {
+    if lan_revoked() {
         write_json_response(
             &mut write_stream,
             403,
@@ -712,7 +967,8 @@ fn handle_http_connection(stream: TcpStream, expected_token_sha256: &str, ota_en
         headers.get("authorization").map(String::as_str),
         expected_token_sha256,
     );
-    let query_ok = path.starts_with("/v1/screen/")
+    let query_ok = method == "GET"
+        && path.starts_with("/v1/screen/")
         && query_param(query, "token").is_some_and(|t| verify_raw_token(&t, expected_token_sha256));
     if !bearer_ok && !query_ok {
         write_json_response(
@@ -723,10 +979,6 @@ fn handle_http_connection(stream: TcpStream, expected_token_sha256: &str, ota_en
         return;
     }
 
-    let content_length: u64 = headers
-        .get("content-length")
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(0);
     let expected_sha = headers
         .get("x-sbm-sha256")
         .map(|s| s.trim().to_ascii_lowercase());
@@ -749,11 +1001,11 @@ fn handle_http_connection(stream: TcpStream, expected_token_sha256: &str, ota_en
         }
         ("POST", "/v1/ctl") => match read_exact_bounded(&mut reader, content_length, 256 * 1024) {
             Ok(body) => match serde_json::from_slice::<ClientRequest>(&body) {
-                Ok(ClientRequest::InternalInstall { .. }) => {
+                Ok(req) if !req.is_remote_safe() => {
                     write_json_response(
                         &mut write_stream,
                         403,
-                        &json!({"error": "Internal installation requires the local console"}),
+                        &json!({"code": "unauthorized_scope", "error": "Request is outside the remote control allowlist"}),
                     );
                 }
                 Ok(req) => {
@@ -763,11 +1015,7 @@ fn handle_http_connection(stream: TcpStream, expected_token_sha256: &str, ota_en
                         200,
                         &json!({ "ok": true, "response": handled.response }),
                     );
-                    match handled.after {
-                        crate::AfterAction::None => {}
-                        crate::AfterAction::Reboot => crate::delayed_systemctl(&["reboot"]),
-                        crate::AfterAction::PowerOff => crate::delayed_systemctl(&["poweroff"]),
-                    }
+                    crate::run_after(handled.after);
                 }
                 Err(err) => write_json_response(
                     &mut write_stream,
@@ -822,88 +1070,43 @@ fn handle_http_connection(stream: TcpStream, expected_token_sha256: &str, ota_en
                             Some("trial_scheduled" | "rolled_back")
                         )
                     {
-                        crate::delayed_systemctl(&["reboot"]);
+                        crate::schedule_reboot();
                     }
                 }
                 Err(err) => write_json_response(&mut write_stream, 400, &json!({"error": err})),
             }
         }
-        ("POST", "/v1/ota/uefi") => {
-            let Ok(_guard) = OTA_MUTATIONS.try_lock() else {
-                write_json_response(
-                    &mut write_stream,
-                    409,
-                    &json!({"error": "An OTA operation is already running"}),
-                );
-                return;
-            };
-            if !ota_enabled {
-                write_json_response(&mut write_stream, 403, &json!({"error": "OTA disabled"}));
-                return;
-            }
-            match handle_ota_uefi(&mut reader, content_length, expected_sha.as_deref()) {
-                Ok(receipt) => {
-                    write_json_response(&mut write_stream, 200, &receipt);
-                    if reboot_after {
-                        crate::delayed_systemctl(&["reboot"]);
-                    }
-                }
-                Err(err) => write_json_response(&mut write_stream, 400, &json!({"error": err})),
-            }
+        ("POST", "/v1/ota/uefi" | "/v1/ota/bundle" | "/v1/ota/core") => {
+            write_json_response(
+                &mut write_stream,
+                410,
+                &json!({
+                    "code": "deprecated_endpoint",
+                    "error": "Use /v1/components/deploy for signed components or /v1/ota/full for base OS images"
+                }),
+            );
         }
-        ("POST", "/v1/ota/bundle") => {
-            let Ok(_guard) = OTA_MUTATIONS.try_lock() else {
+        (_, path) if path == "/v1/components" || path.starts_with("/v1/components/") => {
+            if method == "POST" && !ota_enabled {
                 write_json_response(
                     &mut write_stream,
-                    409,
-                    &json!({"error": "An OTA operation is already running"}),
+                    403,
+                    &json!({
+                        "code": "unauthorized_scope", "error": "OTA disabled"
+                    }),
                 );
                 return;
-            };
-            if !ota_enabled {
-                write_json_response(&mut write_stream, 403, &json!({"error": "OTA disabled"}));
-                return;
             }
-            let target = query_param(query, "target").unwrap_or_else(|| "bundle".to_string());
-            let name = query_param(query, "name");
-            match handle_ota_bundle(
-                &mut reader,
+            let (status, body, after) = crate::components::handle_http(
+                method,
+                path,
+                query,
+                headers.get("content-type").map(String::as_str),
                 content_length,
-                expected_sha.as_deref(),
-                &target,
-                name.as_deref(),
-            ) {
-                Ok(receipt) => {
-                    write_json_response(&mut write_stream, 200, &receipt);
-                    if reboot_after {
-                        crate::delayed_systemctl(&["reboot"]);
-                    }
-                }
-                Err(err) => write_json_response(&mut write_stream, 400, &json!({"error": err})),
-            }
-        }
-        ("POST", "/v1/ota/core") => {
-            let Ok(_guard) = OTA_MUTATIONS.try_lock() else {
-                write_json_response(
-                    &mut write_stream,
-                    409,
-                    &json!({"error": "An OTA operation is already running"}),
-                );
-                return;
-            };
-            if !ota_enabled {
-                write_json_response(&mut write_stream, 403, &json!({"error": "OTA disabled"}));
-                return;
-            }
-            match handle_ota_core(&mut reader, content_length, expected_sha.as_deref()) {
-                Ok(receipt) => {
-                    write_json_response(&mut write_stream, 200, &receipt);
-                    if reboot_after {
-                        crate::delayed_systemctl(&["reboot"]);
-                    }
-                }
-                Err(err) => write_json_response(&mut write_stream, 400, &json!({"error": err})),
-            }
+                &mut reader,
+            );
+            write_json_response(&mut write_stream, status, &body);
+            crate::components::run_after(after);
         }
         ("GET", "/v1/boot/targets") => {
             let report = inspect_boot_targets();
@@ -916,7 +1119,7 @@ fn handle_http_connection(stream: TcpStream, expected_token_sha256: &str, ota_en
                         Ok((receipt, should_reboot)) => {
                             write_json_response(&mut write_stream, 200, &receipt);
                             if should_reboot || reboot_after {
-                                crate::delayed_systemctl(&["reboot"]);
+                                crate::schedule_reboot();
                             }
                         }
                         Err(err) => {
@@ -946,6 +1149,15 @@ fn handle_http_connection(stream: TcpStream, expected_token_sha256: &str, ota_en
                 Err(err) => write_json_response(&mut write_stream, 400, &json!({"error": err})),
             }
         }
+        ("POST", "/v1/extensions/desktop") if crate::production_trust() => {
+            write_json_response(
+                &mut write_stream,
+                403,
+                &json!({
+                    "code": "unauthorized_scope", "error": "Desktop extensions are disabled on production builds"
+                }),
+            );
+        }
         ("POST", "/v1/extensions/desktop") => {
             match crate::remote_screen::trigger_install_desktop() {
                 Ok(receipt) => write_json_response(&mut write_stream, 200, &receipt),
@@ -966,14 +1178,14 @@ fn handle_http_connection(stream: TcpStream, expected_token_sha256: &str, ota_en
                 200,
                 &json!({"ok": true, "action": "rebooting"}),
             );
-            crate::delayed_systemctl(&["reboot"]);
+            crate::schedule_reboot();
         }
         _ => write_json_response(&mut write_stream, 404, &json!({"error": "not found"})),
     }
 }
 
 fn read_exact_bounded<R: Read>(reader: &mut R, len: u64, max: usize) -> Result<Vec<u8>, String> {
-    if len as usize > max {
+    if len > max as u64 {
         return Err(format!("payload {len} bytes exceeds limit {max}"));
     }
     let mut buf = vec![0u8; len as usize];
@@ -981,29 +1193,6 @@ fn read_exact_bounded<R: Read>(reader: &mut R, len: u64, max: usize) -> Result<V
         .read_exact(&mut buf)
         .map_err(|e| format!("failed reading request body: {e}"))?;
     Ok(buf)
-}
-
-/// Validate PE32+ EFI executable header and CPU machine type (`0x8664` or `0xAA64`).
-pub fn validate_pe_efi(bytes: &[u8], expected_arch: &str) -> Result<(), String> {
-    if bytes.len() < 0x100 || &bytes[0..2] != b"MZ" {
-        return Err("not a valid PE/COFF EFI executable (missing MZ header)".into());
-    }
-    let pe_off = u32::from_le_bytes([bytes[0x3c], bytes[0x3d], bytes[0x3e], bytes[0x3f]]) as usize;
-    if pe_off + 24 > bytes.len() || &bytes[pe_off..pe_off + 4] != b"PE\0\0" {
-        return Err("invalid PE signature".into());
-    }
-    let machine = u16::from_le_bytes([bytes[pe_off + 4], bytes[pe_off + 5]]);
-    let want = match expected_arch {
-        "x86_64" => 0x8664u16,
-        "aarch64" => 0xAA64u16,
-        _ => machine,
-    };
-    if machine != want {
-        return Err(format!(
-            "PE machine mismatch: got 0x{machine:04x}, expected 0x{want:04x} ({expected_arch})"
-        ));
-    }
-    Ok(())
 }
 
 static OTA_MUTATIONS: Mutex<()> = Mutex::new(());
@@ -1042,7 +1231,7 @@ fn stage_full_ota(
             return Err("Incomplete full OTA upload".into());
         }
         file.sync_all().map_err(|e| e.to_string())?;
-        if LAN_REVOKED.load(Ordering::SeqCst) {
+        if lan_revoked() {
             return Err("LAN access was revoked during upload".into());
         }
         crate::internal_install::run(
@@ -1062,294 +1251,12 @@ fn full_ota_control(reader: &mut impl Read, len: u64) -> Result<Value, String> {
         .as_str()
         .filter(|op| matches!(*op, "trial" | "activate" | "rollback"))
         .ok_or("Unknown full OTA operation")?;
+    if lan_revoked() {
+        return Err("LAN access was revoked".into());
+    }
     crate::internal_install::run(&json!({
         "action": "full_ota", "operation": operation, "sha256": value["sha256"], "bitlocker_ack": value["bitlocker_ack"] == true
     }))
-}
-
-fn handle_ota_uefi<R: Read>(
-    reader: &mut R,
-    content_length: u64,
-    expected_sha: Option<&str>,
-) -> Result<Value, String> {
-    let want_sha = expected_sha.ok_or("missing required X-SBM-SHA256 header")?;
-    let body = read_exact_bounded(reader, content_length, MAX_UEFI_OTA_BYTES)?;
-    let actual_sha = hex::encode(Sha256::digest(&body));
-    if !constant_time_eq(actual_sha.as_bytes(), want_sha.as_bytes()) {
-        return Err(format!(
-            "SHA-256 mismatch: got {actual_sha}, expected {want_sha}"
-        ));
-    }
-    validate_pe_efi(&body, std::env::consts::ARCH)?;
-
-    let esp_root = locate_boot_esp_rw(Duration::from_secs(3))
-        .ok_or("boot ESP could not be mounted read-write")?;
-    if esp_root.join("EFI/sbm/install-receipt.json").is_file()
-        || esp_root
-            .join("EFI/sbm/state/full-ota/receipt.json")
-            .is_file()
-    {
-        return Err("This OTA operation requires recovery USB media".into());
-    }
-    let boot_name = match std::env::consts::ARCH {
-        "aarch64" => "BOOTAA64.EFI",
-        _ => "BOOTX64.EFI",
-    };
-    let target = esp_root.join("EFI/BOOT").join(boot_name);
-    atomic_replace_with_backup(&target, &body)?;
-    sync_filesystem();
-
-    let note = format!(
-        "OTA updated {} ({} bytes, sha256={})",
-        target.display(),
-        body.len(),
-        &actual_sha[..12]
-    );
-    set_last_ota_note(&note);
-    crate::kmsg(&format!(
-        "SBM_OTA_UEFI ok bytes={} sha256={actual_sha}",
-        body.len()
-    ));
-    Ok(json!({
-        "ok": true,
-        "target": format!("EFI/BOOT/{boot_name}"),
-        "bytes": body.len(),
-        "sha256": actual_sha,
-        "backup": format!("EFI/BOOT/{boot_name}.prev"),
-    }))
-}
-
-fn handle_ota_bundle<R: Read>(
-    reader: &mut R,
-    content_length: u64,
-    expected_sha: Option<&str>,
-    target: &str,
-    name: Option<&str>,
-) -> Result<Value, String> {
-    let body = read_exact_bounded(reader, content_length, MAX_BUNDLE_OTA_BYTES)?;
-    let actual_sha = hex::encode(Sha256::digest(&body));
-    if let Some(want) = expected_sha
-        && !constant_time_eq(actual_sha.as_bytes(), want.as_bytes())
-    {
-        return Err(format!(
-            "SHA-256 mismatch: got {actual_sha}, expected {want}"
-        ));
-    }
-    let esp_root = locate_boot_esp_rw(Duration::from_secs(3))
-        .ok_or("boot ESP could not be mounted read-write")?;
-    if esp_root.join("EFI/sbm/install-receipt.json").is_file()
-        || esp_root
-            .join("EFI/sbm/state/full-ota/receipt.json")
-            .is_file()
-    {
-        return Err("This OTA operation requires recovery USB media".into());
-    }
-
-    let rel_dest = match target {
-        "bundle" => {
-            serde_json::from_slice::<Value>(&body)
-                .map_err(|e| format!("invalid bundle JSON: {e}"))?;
-            "EFI/SBM/bundle.json".to_string()
-        }
-        "custom-ui" => {
-            validate_pe_efi(&body, std::env::consts::ARCH)?;
-            "EFI/SBM/ui/custom.efi".to_string()
-        }
-        "logo" => {
-            let safe = sanitize_filename(name.ok_or("missing ?name=<file>.qoi")?, ".qoi")?;
-            if body.len() < 14 || &body[0..4] != b"qoif" {
-                return Err("not a valid QOI image (missing qoif header)".into());
-            }
-            format!("EFI/SBM/cache/logos/{safe}")
-        }
-        other => return Err(format!("unknown bundle OTA target `{other}`")),
-    };
-
-    let dest = esp_root.join(&rel_dest);
-    atomic_replace_with_backup(&dest, &body)?;
-    sync_filesystem();
-
-    let note = format!("OTA updated {rel_dest} ({} bytes)", body.len());
-    set_last_ota_note(&note);
-    crate::kmsg(&format!(
-        "SBM_OTA_BUNDLE ok target={rel_dest} bytes={}",
-        body.len()
-    ));
-    Ok(json!({
-        "ok": true,
-        "target": rel_dest,
-        "bytes": body.len(),
-        "sha256": actual_sha,
-    }))
-}
-
-fn handle_ota_core<R: Read>(
-    reader: &mut R,
-    content_length: u64,
-    expected_sha: Option<&str>,
-) -> Result<Value, String> {
-    let want_sha = expected_sha.ok_or("missing required X-SBM-SHA256 header")?;
-    if content_length == 0 || content_length > MAX_CORE_OTA_BYTES {
-        return Err(format!(
-            "core UKI size {content_length} out of bounds (1..={MAX_CORE_OTA_BYTES})"
-        ));
-    }
-    let esp_root = locate_boot_esp_rw(Duration::from_secs(3))
-        .ok_or("boot ESP could not be mounted read-write")?;
-    if esp_root.join("EFI/sbm/install-receipt.json").is_file()
-        || esp_root
-            .join("EFI/sbm/state/full-ota/receipt.json")
-            .is_file()
-    {
-        return Err("This OTA operation requires recovery USB media".into());
-    }
-    let uki_name = match std::env::consts::ARCH {
-        "aarch64" => "sbm-core-aarch64.efi",
-        _ => "sbm-core-x86_64.efi",
-    };
-    let slot_dir = esp_root.join("EFI/sbm/recovery/slot-a");
-    fs::create_dir_all(&slot_dir).map_err(|e| e.to_string())?;
-    let dest = slot_dir.join(uki_name);
-    let tmp = slot_dir.join(format!("{uki_name}.new"));
-
-    // Stream directly to disk while hashing (esp32-bios streaming OTA model).
-    let mut out = File::create(&tmp).map_err(|e| format!("create tmp UKI: {e}"))?;
-    let mut hasher = Sha256::new();
-    let mut header_sample = Vec::with_capacity(512);
-    let mut remaining = content_length;
-    let mut chunk = vec![0u8; 64 * 1024];
-    while remaining > 0 {
-        let to_read = (remaining as usize).min(chunk.len());
-        reader
-            .read_exact(&mut chunk[..to_read])
-            .map_err(|e| format!("stream interrupted: {e}"))?;
-        if header_sample.len() < 512 {
-            let take = (512 - header_sample.len()).min(to_read);
-            header_sample.extend_from_slice(&chunk[..take]);
-        }
-        hasher.update(&chunk[..to_read]);
-        out.write_all(&chunk[..to_read])
-            .map_err(|e| format!("write tmp UKI: {e}"))?;
-        remaining -= to_read as u64;
-    }
-    out.sync_all().map_err(|e| format!("fsync tmp UKI: {e}"))?;
-    drop(out);
-
-    let actual_sha = hex::encode(hasher.finalize());
-    if !constant_time_eq(actual_sha.as_bytes(), want_sha.as_bytes()) {
-        let _ = fs::remove_file(&tmp);
-        return Err(format!(
-            "SHA-256 mismatch: got {actual_sha}, expected {want_sha}"
-        ));
-    }
-    if let Err(err) = validate_pe_efi(&header_sample, std::env::consts::ARCH) {
-        let _ = fs::remove_file(&tmp);
-        return Err(err);
-    }
-
-    if dest.exists() {
-        let prev = slot_dir.join(format!("{uki_name}.prev"));
-        let _ = fs::copy(&dest, &prev);
-    }
-    fs::rename(&tmp, &dest).map_err(|e| format!("activate UKI: {e}"))?;
-    let manifest_updated =
-        update_recovery_manifest(&esp_root, uki_name, &actual_sha, content_length);
-    sync_filesystem();
-
-    let note = format!(
-        "OTA updated Core UKI ({content_length} bytes, sha256={})",
-        &actual_sha[..12]
-    );
-    set_last_ota_note(&note);
-    crate::kmsg(&format!(
-        "SBM_OTA_CORE ok bytes={content_length} sha256={actual_sha} manifest_updated={manifest_updated}"
-    ));
-    Ok(json!({
-        "ok": true,
-        "target": format!("EFI/sbm/recovery/slot-a/{uki_name}"),
-        "bytes": content_length,
-        "sha256": actual_sha,
-        "manifest_updated": manifest_updated,
-    }))
-}
-
-fn update_recovery_manifest(
-    esp_root: &Path,
-    uki_name: &str,
-    sha256: &str,
-    size_bytes: u64,
-) -> bool {
-    let manifest_path = esp_root.join("EFI/sbm/recovery/manifest.json");
-    let Ok(text) = fs::read_to_string(&manifest_path) else {
-        return false;
-    };
-    let Ok(mut doc) = serde_json::from_str::<Value>(&text) else {
-        return false;
-    };
-    let mut updated = false;
-    if let Some(slots) = doc.get_mut("slots").and_then(Value::as_array_mut) {
-        for slot in slots {
-            let matches_uki = slot
-                .get("uki_path")
-                .and_then(Value::as_str)
-                .is_some_and(|p| p.ends_with(uki_name));
-            if matches_uki {
-                slot["sha256"] = Value::String(sha256.to_string());
-                slot["size_bytes"] = json!(size_bytes);
-                updated = true;
-            }
-        }
-    }
-    if updated
-        && let Ok(bytes) = serde_json::to_vec_pretty(&doc)
-        && atomic_replace_with_backup(&manifest_path, &bytes).is_ok()
-    {
-        return true;
-    }
-    false
-}
-
-fn atomic_replace_with_backup(dest: &Path, bytes: &[u8]) -> Result<(), String> {
-    if let Some(parent) = dest.parent() {
-        fs::create_dir_all(parent).map_err(|e| format!("mkdir {}: {e}", parent.display()))?;
-    }
-    let tmp = dest.with_extension("new");
-    {
-        let mut f = File::create(&tmp).map_err(|e| format!("create {}: {e}", tmp.display()))?;
-        f.write_all(bytes)
-            .map_err(|e| format!("write {}: {e}", tmp.display()))?;
-        f.sync_all()
-            .map_err(|e| format!("sync {}: {e}", tmp.display()))?;
-    }
-    if dest.exists() {
-        let prev = PathBuf::from(format!("{}.prev", dest.display()));
-        let _ = fs::copy(dest, &prev);
-    }
-    fs::rename(&tmp, dest).map_err(|e| format!("rename to {}: {e}", dest.display()))?;
-    Ok(())
-}
-
-fn sync_filesystem() {
-    if let Some(sync_bin) = crate::first_existing(&["/usr/bin/sync", "/bin/sync"]) {
-        let _ = Command::new(sync_bin).status();
-    }
-}
-
-fn sanitize_filename(raw: &str, required_ext: &str) -> Result<String, String> {
-    let name = raw.trim();
-    if name.is_empty()
-        || name.len() > 96
-        || name.contains('/')
-        || name.contains('\\')
-        || name.contains("..")
-        || !name.to_ascii_lowercase().ends_with(required_ext)
-        || !name
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
-    {
-        return Err(format!("invalid filename `{name}`"));
-    }
-    Ok(name.to_string())
 }
 
 fn run_readonly_diagnostic(check: &str) -> Value {
@@ -1410,11 +1317,6 @@ fn read_sbm_version() -> String {
         .unwrap_or_else(|| sbm_runtime::SBM_VERSION.to_string())
 }
 
-fn set_last_ota_note(note: &str) {
-    let mut guard = state_lock().lock().unwrap_or_else(|p| p.into_inner());
-    guard.last_ota_note = Some(note.to_string());
-}
-
 fn write_json_response(stream: &mut TcpStream, status: u16, body: &Value) {
     let reason = match status {
         200 => "OK",
@@ -1422,9 +1324,30 @@ fn write_json_response(stream: &mut TcpStream, status: u16, body: &Value) {
         401 => "Unauthorized",
         403 => "Forbidden",
         404 => "Not Found",
+        409 => "Conflict",
+        410 => "Gone",
+        411 => "Length Required",
+        413 => "Payload Too Large",
+        415 => "Unsupported Media Type",
+        422 => "Unprocessable Entity",
+        503 => "Service Unavailable",
+        507 => "Insufficient Storage",
         _ => "Internal Server Error",
     };
-    let payload = serde_json::to_vec(body).unwrap_or_else(|_| b"{}".to_vec());
+    let payload = if status >= 400 && body.get("code").is_none() {
+        let code = match status {
+            400 => "invalid_schema",
+            401 | 403 => "unauthorized_scope",
+            404 => "target_not_found",
+            409 => "operation_in_progress",
+            507 => "insufficient_esp_space",
+            _ => "internal_error",
+        };
+        serde_json::to_vec(&json!({ "code": code, "error": body["error"] }))
+    } else {
+        serde_json::to_vec(body)
+    }
+    .unwrap_or_else(|_| b"{}".to_vec());
     let header = format!(
         "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
         payload.len()
@@ -1448,75 +1371,7 @@ struct RemoteBootNextRequest {
     reboot: bool,
 }
 
-fn try_mount_sbm_labeled_esp() -> Option<PathBuf> {
-    let target = PathBuf::from("/run/sbm/boot-efi");
-    if target.join("EFI").is_dir() || target.join("efi").is_dir() {
-        return Some(target);
-    }
-    let out = crate::command_stdout(&crate::blkid_bin(), &["-o", "export"])?;
-    let mut primary: Vec<String> = Vec::new();
-    let mut fallback: Vec<String> = Vec::new();
-    for stanza in out.split("\n\n") {
-        let mut dev = None;
-        let mut fstype = None;
-        let mut label = None;
-        for line in stanza.lines() {
-            if let Some(v) = line.strip_prefix("DEVNAME=") {
-                dev = Some(v.trim().to_string());
-            } else if let Some(v) = line.strip_prefix("TYPE=") {
-                fstype = Some(v.trim().to_string());
-            } else if let Some(v) = line.strip_prefix("LABEL=") {
-                label = Some(v.trim().to_string());
-            }
-        }
-        let (Some(dev), Some(fstype)) = (dev, fstype) else {
-            continue;
-        };
-        if !fstype.eq_ignore_ascii_case("vfat") {
-            continue;
-        }
-        if label
-            .as_deref()
-            .is_some_and(|l| l.eq_ignore_ascii_case("SBM") || l.eq_ignore_ascii_case("SBM_CORE"))
-        {
-            primary.push(dev);
-        } else {
-            fallback.push(dev);
-        }
-    }
-    let mount_bin =
-        crate::first_existing(&["/bin/mount", "/usr/bin/mount"]).unwrap_or_else(|| "mount".into());
-    let umount_bin = crate::first_existing(&["/bin/umount", "/usr/bin/umount"])
-        .unwrap_or_else(|| "umount".into());
-    for (idx, list) in [primary, fallback].into_iter().enumerate() {
-        for dev in list {
-            let _ = fs::create_dir_all(&target);
-            let status = Command::new(&mount_bin)
-                .args([
-                    "-t",
-                    "vfat",
-                    "-o",
-                    "rw,uid=0,gid=0,fmask=0177,dmask=0077",
-                    &dev,
-                ])
-                .arg(&target)
-                .status();
-            if status.is_ok_and(|s| s.success()) {
-                let has_efi = target.join("EFI").is_dir() || target.join("efi").is_dir();
-                let has_sbm = target.join("EFI/SBM").is_dir()
-                    || target.join("EFI/sbm").is_dir()
-                    || target.join("efi/sbm").is_dir();
-                if (idx == 0 && has_efi) || has_sbm {
-                    return Some(target);
-                }
-                let _ = Command::new(&umount_bin).arg(&target).status();
-            }
-        }
-    }
-    None
-}
-
-fn unblock_wifi_rfkill() {
+pub(crate) fn unblock_wifi_rfkill() {
     let Ok(entries) = fs::read_dir("/sys/class/rfkill") else {
         return;
     };
@@ -1818,15 +1673,23 @@ fn has_ipv4_on_wifi() -> bool {
     out.lines().any(|l| l.contains(" wl"))
 }
 
-/// Periodically snapshots boot/hardware/Wi-Fi/Wayland diagnostics onto the USB
+/// Periodically snapshots boot, hardware, Wi-Fi and UI diagnostics onto the USB
 /// ESP at `EFI/SBM/logs/core-boot.log` so any bare-metal boot issue leaves a
 /// complete trace readable on another machine.
-fn spawn_persistent_boot_logger(esp_root: PathBuf) {
+fn spawn_persistent_boot_logger() {
+    let done = crate::layout().run_sbm().join("boot-log-done");
+    if done.exists() {
+        return;
+    }
     thread::spawn(move || {
         for delay_secs in [3u64, 9, 15] {
             thread::sleep(Duration::from_secs(delay_secs));
-            write_boot_log_snapshot(&esp_root);
+            let _ = crate::with_boot_esp(|root| {
+                write_boot_log_snapshot(root);
+                Ok(())
+            });
         }
+        let _ = sbm_component_boot::fsutil::write_atomic(&done, b"1\n", 0o600);
     });
 }
 
@@ -1987,7 +1850,6 @@ fn write_boot_log_snapshot(esp_root: &Path) {
         let _ = f.write_all(out.as_bytes());
         let _ = f.sync_all();
     }
-    sync_filesystem();
 }
 
 fn inspect_boot_targets() -> Value {
@@ -2058,12 +1920,21 @@ fn handle_remote_boot_next(req: RemoteBootNextRequest) -> Result<(Value, bool), 
                 "invalid UEFI boot_num `{boot_num}` (expected 4 hex digits like 0001)"
             ));
         }
+        let _guard = crate::bootnext_lock()?;
+        if lan_revoked() {
+            return Err("LAN access was revoked".into());
+        }
         let bin = crate::first_existing(&[
             "/usr/bin/efibootmgr",
             "/usr/sbin/efibootmgr",
             "/sbin/efibootmgr",
         ])
         .ok_or_else(|| "efibootmgr not available".to_string())?;
+        let report = crate::command_stdout(&bin, &["-v"])
+            .ok_or("Could not inspect pending firmware boot")?;
+        if report.lines().any(|line| line.starts_with("BootNext:")) {
+            return Err("A firmware one-shot boot is already scheduled".into());
+        }
         let status = Command::new(bin)
             .args(["--bootnext", boot_num])
             .status()
@@ -2092,66 +1963,90 @@ fn handle_remote_boot_next(req: RemoteBootNextRequest) -> Result<(Value, bool), 
         .ok_or_else(|| "target_id or boot_num is required".to_string())?
         .to_string();
 
-    let esp_root = locate_boot_esp_rw(Duration::from_secs(5))
-        .ok_or_else(|| "boot ESP unavailable for writing boot policy".to_string())?;
-    let policy_path = find_esp_file(&esp_root, &["EFI/SBM/policy.json", "EFI/sbm/policy.json"])
-        .unwrap_or_else(|| esp_root.join("EFI/SBM/policy.json"));
+    crate::with_boot_esp(|esp_root| {
+        let _guard = crate::bootnext_lock()?;
+        if lan_revoked() {
+            return Err("LAN access was revoked".into());
+        }
+        let policy_path =
+            sbm_component_boot::fsutil::resolve_ci_for_write(esp_root, "EFI/sbm/policy.json")
+                .ok_or("Boot ESP is missing EFI/sbm")?;
 
-    let mut policy = fs::read_to_string(&policy_path)
-        .ok()
-        .and_then(|s| serde_json::from_str::<BootPolicy>(&s).ok())
-        .unwrap_or(BootPolicy {
-            schema_version: SCHEMA_VERSION_V1.to_string(),
-            policy_revision: 0,
-            default_target: None,
-            fallback_target: None,
-            timeout_seconds: 5,
-            one_shot: None,
-            max_failed_attempts: 3,
-            network_policy_timeout_ms: 0,
-            allow_remote_boot_select: true,
-            offline_behavior: OfflineBehavior::UseLocalPolicy,
-        });
+        let mut policy = fs::read_to_string(&policy_path)
+            .ok()
+            .and_then(|s| serde_json::from_str::<BootPolicy>(&s).ok())
+            .unwrap_or(BootPolicy {
+                schema_version: SCHEMA_VERSION_V1.to_string(),
+                policy_revision: 0,
+                default_target: None,
+                fallback_target: None,
+                timeout_seconds: 5,
+                one_shot: None,
+                max_failed_attempts: 3,
+                network_policy_timeout_ms: 0,
+                allow_remote_boot_select: true,
+                offline_behavior: OfflineBehavior::UseLocalPolicy,
+            });
 
-    policy.policy_revision = policy.policy_revision.saturating_add(1);
-    policy.allow_remote_boot_select = true;
-    if mode == "default" {
-        policy.default_target = Some(BootTargetId(target_id.clone()));
-        policy.one_shot = None;
-    } else {
-        policy.one_shot = Some(OneShotBoot {
-            target_id: BootTargetId(target_id.clone()),
-            command_id: Some(format!("lan-ota-{}", policy.policy_revision)),
-            expires_at_unix: None,
-            consumed: false,
-        });
-    }
+        policy.policy_revision = policy.policy_revision.saturating_add(1);
+        policy.allow_remote_boot_select = true;
+        if mode == "default" {
+            policy.default_target = Some(BootTargetId(target_id.clone()));
+            policy.one_shot = None;
+        } else {
+            policy.one_shot = Some(OneShotBoot {
+                target_id: BootTargetId(target_id.clone()),
+                command_id: Some(format!("lan-ota-{}", policy.policy_revision)),
+                expires_at_unix: None,
+                consumed: false,
+            });
+        }
 
-    let bytes = serde_json::to_vec_pretty(&policy)
-        .map_err(|e| format!("failed to serialize BootPolicy: {e}"))?;
-    atomic_replace_with_backup(&policy_path, &bytes)?;
-    sync_filesystem();
-    crate::kmsg(&format!(
-        "SBM_REMOTE_BOOT_SELECT mode={mode} target_id={target_id} revision={}",
-        policy.policy_revision
-    ));
+        let bytes = serde_json::to_vec_pretty(&policy)
+            .map_err(|e| format!("failed to serialize BootPolicy: {e}"))?;
+        sbm_component_boot::fsutil::write_durable(&policy_path, &bytes, 0o600)
+            .map_err(|err| err.to_string())?;
+        crate::kmsg(&format!(
+            "SBM_REMOTE_BOOT_SELECT mode={mode} target_id={target_id} revision={}",
+            policy.policy_revision
+        ));
 
-    Ok((
-        json!({
-            "ok": true,
-            "mode": mode,
-            "target_id": target_id,
-            "policy_revision": policy.policy_revision,
-            "policy_path": policy_path.display().to_string(),
-            "rebooting": req.reboot,
-        }),
-        req.reboot,
-    ))
+        Ok((
+            json!({
+                "ok": true,
+                "mode": mode,
+                "target_id": target_id,
+                "policy_revision": policy.policy_revision,
+                "policy_path": policy_path.display().to_string(),
+                "rebooting": req.reboot,
+            }),
+            req.reboot,
+        ))
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn http_head_requires_unambiguous_bounded_framing() {
+        fn parse(bytes: &[u8]) -> Result<HttpHead, HttpHeadError> {
+            read_http_head(&mut std::io::Cursor::new(bytes))
+        }
+
+        let valid = b"POST /v1/components/deploy HTTP/1.1\r\nContent-Length: 42\r\n\r\n";
+        assert_eq!(parse(valid).unwrap().2, 42);
+        let missing = b"POST /v1/reboot HTTP/1.1\r\n\r\n";
+        assert_eq!(parse(missing).unwrap_err().0, 411);
+        let duplicate =
+            b"POST /v1/reboot HTTP/1.1\r\nContent-Length: 0\r\ncontent-length: 0\r\n\r\n";
+        assert_eq!(parse(duplicate).unwrap_err().0, 400);
+        let transfer = b"POST /v1/reboot HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n";
+        assert_eq!(parse(transfer).unwrap_err().0, 400);
+        let oversized = format!("GET /{} HTTP/1.1\r\n\r\n", "a".repeat(HTTP_LINE_CAP));
+        assert_eq!(parse(oversized.as_bytes()).unwrap_err().0, 400);
+    }
 
     #[test]
     fn ssh_host_fingerprint_only_reports_the_ed25519_sha256_digest() {
@@ -2177,7 +2072,10 @@ mod tests {
 
     #[test]
     fn iwd_filename_encodes_simple_and_special_ssids() {
-        assert_eq!(iwd_network_filename("ExampleNetwork", false), "ExampleNetwork.psk");
+        assert_eq!(
+            iwd_network_filename("ExampleNetwork", false),
+            "ExampleNetwork.psk"
+        );
         assert_eq!(
             iwd_network_filename("Guest Wi-Fi", true),
             "Guest Wi-Fi.open"
@@ -2202,21 +2100,23 @@ mod tests {
     }
 
     #[test]
-    fn pe_validation_accepts_matching_arch_and_rejects_garbage() {
-        assert!(validate_pe_efi(b"not a pe file", "x86_64").is_err());
-        let mut fake_pe = vec![0u8; 0x120];
-        fake_pe[0] = b'M';
-        fake_pe[1] = b'Z';
-        fake_pe[0x3c] = 0x80;
-        fake_pe[0x80..0x84].copy_from_slice(b"PE\0\0");
-        fake_pe[0x84..0x86].copy_from_slice(&0x8664u16.to_le_bytes());
-        assert!(validate_pe_efi(&fake_pe, "x86_64").is_ok());
-        assert!(validate_pe_efi(&fake_pe, "aarch64").is_err());
-    }
-
-    #[test]
     fn hostname_sanitization_blocks_invalid_chars() {
         assert_eq!(sanitize_hostname("HP-Laptop_01!"), "hp-laptop01");
         assert_eq!(sanitize_hostname("   "), "sbm-recovery");
+    }
+
+    #[test]
+    fn ssh_dropin_enforces_single_session_default_and_supports_unlimited() {
+        let cfg: RemoteProvisionConfig = serde_json::from_str("{}").unwrap();
+        assert_eq!(cfg.ssh_max_sessions, 1);
+
+        let limited = render_lan_sshd_dropin(1, Some("/usr/bin/sbm-ctl"), false);
+        assert!(limited.contains("MaxSessions 1\n"));
+        assert!(limited.contains("ForceCommand /usr/bin/sbm-ctl ssh-gate\n"));
+
+        let unlimited = render_lan_sshd_dropin(0, Some("/usr/bin/sbm-ctl"), false);
+        assert!(!unlimited.contains("MaxSessions"));
+        assert!(unlimited.contains("ForceCommand /usr/bin/sbm-ctl ssh-gate\n"));
+        assert!(limited.contains("PermitRootLogin no\nAllowUsers sbm\n"));
     }
 }

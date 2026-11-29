@@ -76,10 +76,7 @@ fn run_responder(host_label: &str) {
 fn bind_mdns_socket() -> std::io::Result<UdpSocket> {
     #[cfg(target_os = "linux")]
     {
-        use rustix::net::{
-            AddressFamily, SocketAddrV4 as RustixV4, SocketFlags, SocketType, bind_v4, socket_with,
-            sockopt,
-        };
+        use rustix::net::{AddressFamily, SocketFlags, SocketType, bind, socket_with, sockopt};
         let fd = socket_with(
             AddressFamily::INET,
             SocketType::DGRAM,
@@ -89,7 +86,7 @@ fn bind_mdns_socket() -> std::io::Result<UdpSocket> {
         .map_err(|e| std::io::Error::from_raw_os_error(e.raw_os_error()))?;
         let _ = sockopt::set_socket_reuseaddr(&fd, true);
         let _ = sockopt::set_socket_reuseport(&fd, true);
-        bind_v4(&fd, &RustixV4::new(Ipv4Addr::UNSPECIFIED, MDNS_PORT))
+        bind(&fd, &SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, MDNS_PORT))
             .map_err(|e| std::io::Error::from_raw_os_error(e.raw_os_error()))?;
         let sock = UdpSocket::from(fd);
         let _ = sock.join_multicast_v4(&MDNS_ADDR, &Ipv4Addr::UNSPECIFIED);

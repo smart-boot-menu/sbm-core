@@ -39,6 +39,22 @@ SOURCE_DATE_EPOCH = int(os.environ.get("SOURCE_DATE_EPOCH", "1795737600"))
 SBM_VERSION = os.environ.get("SBM_VERSION", "26.11.28#8")
 SBM_SOURCE_VERSION = os.environ.get("SBM_SOURCE_VERSION", "alpine-v2")
 SBM_WITH_DESKTOP = os.environ.get("SBM_WITH_DESKTOP", "0").lower() in ("1", "true", "yes")
+# Signed components (§3.2 item 6): base ABI, epoch floors and trust mode are immutable
+# inside dm-verity. Production images ignore ESP dev keys; dev images accept them.
+SBM_BASE_ABI = int(os.environ.get("SBM_BASE_ABI", "1"))
+SBM_PRODUCTION_TRUST = os.environ.get(
+    "SBM_PRODUCTION_TRUST", "1" if os.environ.get("SBM_BUILD_PROFILE") == "release" else "0"
+)
+if SBM_PRODUCTION_TRUST not in ("0", "1"):
+    raise SystemExit("SBM_PRODUCTION_TRUST must be 0 or 1")
+SBM_BASE_IPC_MIN = os.environ.get("SBM_BASE_IPC_MIN", "1.0")
+SBM_BASE_IPC_MAX = os.environ.get("SBM_BASE_IPC_MAX", "1.0")
+SBM_EPOCH_COMPONENTS = [
+    "CORED", "CTL", "RECOVERY_UI", "INSTALLER", "UEFI_BOOT", "UEFI_UI", "UEFI_BUNDLE", "UEFI_LOGO",
+]
+# Path to the offline-signed release `TrustKeySet` (`scope: "release"`). Without it the
+# image embeds an empty release key set: only dev keys (dev images) can verify overrides.
+SBM_RELEASE_KEYS = os.environ.get("SBM_RELEASE_KEYS", "")
 
 # Discoverable Partitions Specification type GUIDs (x86_64)
 GUID_ESP = "C12A7328-F81F-11D2-BA4B-00A0C93EC93B"
@@ -90,6 +106,7 @@ CORE_PACKAGES = [
     "kexec-tools",
     "rsync",
     "erofs-utils",
+    "squashfs-tools",
 ]
 
 # Optional Wi-Fi firmware packages (installed if present in Alpine repos; GPU/BT/audio excluded)
@@ -362,7 +379,9 @@ def fetch_apk_static(cache_dir: pathlib.Path) -> pathlib.Path:
     return apk_bin
 
 
-def build_rust_musl_binaries(repo_root: pathlib.Path) -> tuple[pathlib.Path, pathlib.Path, pathlib.Path]:
+def build_rust_musl_binaries(
+    repo_root: pathlib.Path,
+) -> tuple[pathlib.Path, pathlib.Path, pathlib.Path, pathlib.Path]:
     env = os.environ.copy()
     cargo_bin = pathlib.Path.home() / ".cargo" / "bin"
     env["PATH"] = f"{cargo_bin}:{env.get('PATH', '')}"
@@ -380,18 +399,22 @@ def build_rust_musl_binaries(repo_root: pathlib.Path) -> tuple[pathlib.Path, pat
             "sbm-cored",
             "-p",
             "sbm-recovery-ui",
+            "-p",
+            "sbm-component-boot",
             "--bin",
             "sbm-cored",
             "--bin",
             "sbm-ctl",
             "--bin",
             "sbm-recovery-ui",
+            "--bin",
+            "sbm-component-boot",
         ],
         cwd=str(repo_root),
         env=env,
     )
     out = repo_root / "target" / "x86_64-unknown-linux-musl" / "release"
-    return out / "sbm-cored", out / "sbm-ctl", out / "sbm-recovery-ui"
+    return out / "sbm-cored", out / "sbm-ctl", out / "sbm-recovery-ui", out / "sbm-component-boot"
 
 
 def build_internal_installer(repo_root: pathlib.Path) -> pathlib.Path:
@@ -1089,6 +1112,7 @@ def write_rootfs_config_and_init(
     sbm_ctl: pathlib.Path,
     sbm_recovery_ui: pathlib.Path,
     sbm_live: pathlib.Path,
+    sbm_component_boot: pathlib.Path,
 ) -> None:
     # Install static musl sbm-cored, sbm-ctl, and sbm-recovery-ui (direct /dev/fb0 GUI)
     usr_bin = rootfs / "usr" / "bin"
@@ -1114,7 +1138,7 @@ def write_rootfs_config_and_init(
             "depmod", "halt", "ifconfig", "init", "insmod", "klogd", "losetup",
             "lsmod", "mdev", "mkswap", "modinfo", "modprobe", "poweroff",
             "reboot", "rmmod", "route", "swapoff", "swapon", "switch_root",
-            "sysctl", "syslogd", "udhcpc",
+            "sysctl", "syslogd", "udhcpc", "chroot",
         ]),
         ("usr/bin", [
             "[", "[[", "awk", "basename", "clear", "cut", "diff", "dirname",
@@ -1123,6 +1147,7 @@ def write_rootfs_config_and_init(
             "printf", "readlink", "realpath", "reset", "seq", "sha256sum",
             "sort", "strings", "tail", "tee", "test", "timeout", "top", "tr",
             "tty", "uniq", "uptime", "wc", "wget", "which", "xargs", "yes",
+            "unshare", "setsid",
         ]),
     ]
     for sub, names in bb_links:
@@ -1140,18 +1165,24 @@ def write_rootfs_config_and_init(
         "root:x:0:0:root:/root:/bin/sh\n"
         "sshd:x:22:22:sshd:/var/empty:/sbin/nologin\n"
         "sbm:x:1000:1000:SBM:/var/lib/sbm:/bin/sh\n"
+        "sbm-ui:x:990:990:SBM Recovery UI:/run/sbm/ui:/sbin/nologin\n"
         "nobody:x:65534:65534:nobody:/:/sbin/nologin\n"
     )
     (etc / "group").write_text(
         "root:x:0:root\n"
+        "tty:x:5:sbm-ui\n"
         "sshd:x:22:\n"
-        "sbm:x:1000:sbm\n"
+        "input:x:23:sbm-ui\n"
+        "video:x:27:sbm-ui\n"
+        "sbm-ui:x:990:\n"
+        "sbm:x:1000:sbm,sbm-ui\n"
         "nobody:x:65534:\n"
     )
     (etc / "shadow").write_text(
         "root:*:19000:0:99999:7:::\n"
         "sshd:!:19000:0:99999:7:::\n"
-        "sbm:!:19000:0:99999:7:::\n"
+        "sbm:*:19000:0:99999:7:::\n"
+        "sbm-ui:!:19000:0:99999:7:::\n"
         "nobody:!:19000:0:99999:7:::\n"
     )
     (etc / "shadow").chmod(0o600)
@@ -1168,12 +1199,39 @@ def write_rootfs_config_and_init(
     sbm_lib = rootfs / "usr" / "lib" / "sbm"
     sbm_lib.mkdir(parents=True, exist_ok=True)
     shutil.copy2(sbm_live, sbm_lib / "sbm-live")
+    # Read-only TCB: boot verifier + PID-1 supervisor (never overridable by components).
+    shutil.copy2(sbm_component_boot, sbm_lib / "sbm-component-boot")
+    (sbm_lib / "sbm-component-boot").chmod(0o755)
+    epochs = "".join(
+        f"SBM_BASE_EPOCH_{name}={int(os.environ.get(f'SBM_BASE_EPOCH_{name}', '1'))}\n"
+        for name in SBM_EPOCH_COMPONENTS
+    )
     (sbm_lib / "release").write_text(
         f"SBM_VERSION={SBM_VERSION}\n"
         f"SBM_SOURCE_VERSION={SBM_SOURCE_VERSION}\n"
         f"SBM_DESKTOP_BUNDLED={1 if SBM_WITH_DESKTOP else 0}\n"
         "SBM_CORE_FLAVOR=recovery-linux-minimal\n"
+        f"SBM_BASE_ABI={SBM_BASE_ABI}\n"
+        f"SBM_BASE_BUILD_UNIX={SOURCE_DATE_EPOCH}\n"
+        f"SBM_PRODUCTION_TRUST={SBM_PRODUCTION_TRUST}\n"
+        f"SBM_BASE_IPC_MIN={SBM_BASE_IPC_MIN}\n"
+        f"SBM_BASE_IPC_MAX={SBM_BASE_IPC_MAX}\n"
+        f"{epochs}"
     )
+    trust_dir = sbm_lib / "trust"
+    trust_dir.mkdir(parents=True, exist_ok=True)
+    if SBM_RELEASE_KEYS:
+        release_keys = json.loads(pathlib.Path(SBM_RELEASE_KEYS).read_text())
+        if release_keys.get("scope") != "release" or release_keys.get("schema_version") != "1.0":
+            raise SystemExit(f"{SBM_RELEASE_KEYS}: not a release-scope TrustKeySet v1.0")
+        if any("secret" in key or "private" in key for key in release_keys.get("keys", [])):
+            raise SystemExit(f"{SBM_RELEASE_KEYS}: refusing to embed private key material")
+    else:
+        if SBM_PRODUCTION_TRUST == "1":
+            print("WARNING: production image without SBM_RELEASE_KEYS: no component override can verify", flush=True)
+        release_keys = {"schema_version": "1.0", "scope": "release", "keys": [], "revoked_key_ids": []}
+    (trust_dir / "release-keys.json").write_text(json.dumps(release_keys, indent=2, sort_keys=True) + "\n")
+    (trust_dir / "release-keys.json").chmod(0o644)
     (etc / "apk").mkdir(parents=True, exist_ok=True)
     (etc / "apk" / "repositories").write_text(
         f"{ALPINE_MIRROR}/{ALPINE_VER}/main\n"
@@ -1193,6 +1251,7 @@ def write_rootfs_config_and_init(
         "KbdInteractiveAuthentication no\n"
         "PermitRootLogin no\n"
         "UseDNS no\n"
+        "PidFile /run/sshd.pid\n"
         "Subsystem sftp /usr/lib/ssh/sftp-server\n"
     )
 
@@ -1237,9 +1296,19 @@ exit 0
     for d in [
         "proc", "sys", "dev", "dev/pts", "run", "run/sbm", "tmp",
         "root", "var/empty", "var/lib/sbm", "boot/efi", "mnt",
+        # `/` is mounted read-only: every runtime mountpoint must already exist.
+        "efi", "opt/desktop",
     ]:
         (rootfs / d).mkdir(parents=True, exist_ok=True)
     (rootfs / "tmp").chmod(0o1777)
+
+    # Hotplug device permissions for the unprivileged `sbm-ui` (uid 990). POSIX ERE `+`
+    # keeps `/dev/tty` (no digits) at its default 0666.
+    (etc / "mdev.conf").write_text(
+        "fb[0-9]+ root:video 0660\n"
+        "input/event[0-9]+ root:input 0660\n"
+        "tty[0-9]+ root:tty 0660\n"
+    )
 
     # Keep simpledrm as the default. Load i915 explicitly for laptop panels that need it.
     modprobe_dir = rootfs / "etc" / "modprobe.d"
@@ -1254,14 +1323,25 @@ export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 export HOME=/root
 export TERM=linux
 
-mount -t proc proc /proc 2>/dev/null || true
-mount -t sysfs sysfs /sys 2>/dev/null || true
-mount -t devtmpfs devtmpfs /dev 2>/dev/null || true
-mkdir -p /dev/pts /run/sbm /tmp /sys/firmware/efi/efivars
+# The initramfs moves /proc, /sys, /dev and /run into the verified root.
+# `/` is read-only dm-verity; /run, /tmp, /root, /etc, /var and /opt/desktop are writable.
+mkdir -p /dev/pts /run/sbm
 mount -t devpts devpts /dev/pts 2>/dev/null || true
 mount -t efivarfs efivarfs /sys/firmware/efi/efivars 2>/dev/null || true
 
-exec 3>/run/sbm/init.log
+# Runtime permissions (§3.2 item 7): /run/sbm 0750 root:sbm, /run/sbm/ui 0750 sbm-ui:sbm,
+# logs readable by the unprivileged UI through the sbm group.
+chown root:sbm /run/sbm && chmod 0750 /run/sbm
+mkdir -p /run/sbm/ui /run/sbm/components
+chown sbm-ui:sbm /run/sbm/ui && chmod 0750 /run/sbm/ui
+chmod 0755 /run/sbm/components
+for f in init.log cored.log recovery-ui.log wifi-debug.log wpa_supplicant.log; do
+    : >>"/run/sbm/$f"
+    chown root:sbm "/run/sbm/$f"
+    chmod 0640 "/run/sbm/$f"
+done
+
+exec 3>>/run/sbm/init.log
 log() { echo "[$(cut -d' ' -f1 /proc/uptime)] $*" >&3; }
 log "Recovery Linux sbm-init starting (demand-paged zero-bloat)"
 
@@ -1270,11 +1350,10 @@ ip link set lo up 2>/dev/null || true
 
 # Load keyboard, USB mouse, and I2C-HID precision touchpad drivers immediately
 modprobe -a -q evdev usbhid hid-generic i8042 atkbd psmouse intel-lpss-pci intel-lpss-acpi i2c-designware-platform i2c-designware-pci i2c-hid-acpi hid-multitouch 2>/dev/null &
+# Coldplug with /etc/mdev.conf permissions, then keep a netlink hotplug daemon so late
+# DRM/fbdev and USB input devices get the same video/input/tty group ownership.
 mdev -s 2>/dev/null || true
-
-# Start sbm-cored IMMEDIATELY (mounts ESP, starts Wi-Fi wpa_supplicant, pubkey sshd, mDNS, :7483 API+Screen+OTA)
-/usr/bin/sbm-cored >/run/sbm/cored.log 2>&1 &
-log "sbm-cored spawned pid=$!"
+mdev -d 2>/dev/null || log "mdev -d hotplug daemon failed to start"
 
 load_panel_driver() {
     for brightness in /sys/class/backlight/*/brightness; do
@@ -1336,34 +1415,33 @@ if [ -c /dev/ttyS0 ] && grep -q "console=ttyS0" /proc/cmdline; then
             echo "UPTIME: $(cat /proc/uptime)"
             echo "MODE: $(cat /run/sbm/mode 2>/dev/null)"
             echo "MEM: $(awk '/^(MemTotal|MemAvailable|Buffers|Cached):/{printf "%s%s ", $1, $2}' /proc/meminfo)"
-            echo "SCREEN_QOI: $(ls -l /run/sbm/screen.qoi 2>&1)"
+            echo "SCREEN_QOI: $(ls -l /run/sbm/ui/screen.qoi 2>&1)"
             echo "PS: $(ps -o pid,comm 2>&1 | tr '\n' ' ')"
             echo "IP: $(ip -4 -o a 2>&1 | tr '\n' ' ')"
             echo "BLKID: $(blkid 2>&1 | tr '\n' ' ')"
             echo "CORED_LOG: $(cat /run/sbm/cored.log 2>&1 | tr '\n' ' ')"
             echo "UI_LOG: $(cat /run/sbm/recovery-ui.log 2>&1 | tr '\n' ' ')"
+            echo "COMPONENTS: $(cat /run/sbm/components/state.json 2>&1 | tr '\n' ' ')"
+            echo "INIT_LOG: $(grep sbm-component-boot /run/sbm/init.log 2>&1 | tail -n 20 | tr '\n' ' ')"
             echo "KMSG_SBM: $(dmesg 2>&1 | grep SBM | tr '\n' ' ')"
             echo "=== END_SBM_DEBUG ==="
         } > /dev/ttyS0
     ) &
 fi
 
+# Verify signed component overrides from the boot ESP into RAM and bind-mount them
+# read-only over the base binaries. Any failure means "base binaries only"; never fatal.
+/usr/lib/sbm/sbm-component-boot boot </dev/null >/dev/null 2>&1
+log "sbm-component-boot boot rc=$?"
+
 # Leave boot status visible until the GUI opens the framebuffer and takes over fbcon.
 printf '\033[?25l\033[9;0]' >/dev/tty1 2>/dev/null || true
 echo 0 >/sys/class/graphics/fbcon/cursor_blink 2>/dev/null || true
-while true; do
-    if [ -x /usr/bin/sbm-recovery-ui ]; then
-        /usr/bin/sbm-recovery-ui </dev/tty1 >/run/sbm/recovery-ui.log 2>&1
-        RC=$?
-        log "sbm-recovery-ui exited rc=$RC"
-        { [ "$RC" -eq 0 ] || [ "$RC" -eq 143 ]; } && continue
-    fi
-    for vc in /sys/class/vtconsole/vtcon*; do
-        grep -qi "frame buffer" "$vc/name" 2>/dev/null && echo 1 >"$vc/bind" 2>/dev/null || true
-    done
-    /usr/lib/sbm/recovery-console </dev/tty1 >/dev/tty1 2>&1
-    sleep 1
-done
+
+# Hand PID 1 to the Rust supervisor: zombie reaping, cored -> recovery-ui readiness,
+# crash-loop rollback, F2 shell (exit 77) and orderly reboot/poweroff.
+exec 3>&-
+exec /usr/lib/sbm/sbm-component-boot supervise
 """
     )
     sbm_init.chmod(0o755)
@@ -1416,7 +1494,7 @@ render() {
     printf '  IPv4          :  %s\\033[K\\n' "$IPS"
     printf '  Wi-Fi         :  %s\\033[K\\n' "$WIFI"
     printf '  Wi-Fi Status  :  %.64s\\033[K\\n' "$WIFI_LOG"
-    printf '  Headless SSH  :  %s   (ssh root@%s.local)\\033[K\\n' "$SSHD_STATE" "$HOST"
+    printf '  Headless SSH  :  %s   (ssh sbm@%s.local)\\033[K\\n' "$SSHD_STATE" "$HOST"
     printf '  LAN API / OTA :  %s\\033[K\\n\\033[K\\n' "$CORED_STATE"
     printf '\\033[1;33m  Detected Storage:\\033[0m\\033[K\\n'
     echo "$DISKS" | while IFS= read -r line; do
@@ -1458,14 +1536,14 @@ while true; do
         r|R)
             stty sane 2>/dev/null || true
             printf '\\033[?25h\\nRebooting...\\n'
-            sync
-            reboot -f
+            # BusyBox reboot signals PID 1 (SIGTERM) for an orderly supervisor shutdown.
+            reboot || { sync; reboot -f; }
             ;;
         p|P)
             stty sane 2>/dev/null || true
             printf '\\033[?25h\\nPowering off...\\n'
-            sync
-            poweroff -f
+            # BusyBox poweroff signals PID 1 (SIGUSR2) for an orderly supervisor shutdown.
+            poweroff || { sync; poweroff -f; }
             ;;
     esac
 done
@@ -1473,62 +1551,93 @@ done
     )
     console.chmod(0o755)
 
-    # Opt-in Desktop + GParted extension downloader (zero bloat in base image; runs on demand into RAM overlay)
+    # Opt-in Desktop + GParted extension (§3.2 item 5): a self-contained Alpine chroot in the
+    # /opt/desktop tmpfs. The verified root stays read-only and packages are verified against
+    # the pinned Alpine signing keys shipped inside dm-verity (never --allow-untrusted).
     install_desktop = sbm_lib / "install-desktop"
     install_desktop.write_text(
         """#!/bin/sh
 set -eu
 LOG=/run/sbm/desktop-install.log
-mkdir -p /run/sbm /etc/apk /var/cache/apk /lib/apk/db
+ROOT=/opt/desktop
 exec >>"$LOG" 2>&1
-echo "[$(date -u +%H:%M:%S 2>/dev/null || cut -d' ' -f1 /proc/uptime)] Recovery Linux: starting opt-in Desktop + GParted install..."
+echo "[$(cut -d' ' -f1 /proc/uptime)] Recovery Linux: starting opt-in Desktop + GParted install..."
 
+if grep -qx 'SBM_PRODUCTION_TRUST=1' /usr/lib/sbm/release 2>/dev/null; then
+    echo "ERROR: the optional desktop is disabled on production-trust images"
+    exit 1
+fi
+if [ -x "$ROOT/usr/bin/startx" ] || [ -x /usr/bin/startx ]; then
+    echo "SUCCESS: Desktop + GParted already available"
+    exit 0
+fi
 MEM_AVAIL="$(awk '/^MemAvailable:/{print $2}' /proc/meminfo 2>/dev/null || echo 0)"
 if [ "${MEM_AVAIL:-0}" -lt 524288 ]; then
     echo "ERROR: need at least 512 MiB free RAM for optional Desktop + GParted (available: ${MEM_AVAIL} KiB)"
     exit 1
 fi
-
-APK_BIN=""
-for cand in /sbin/apk /usr/sbin/apk /run/sbm/apk.static; do
-    if [ -x "$cand" ]; then
-        APK_BIN="$cand"
-        break
-    fi
-done
-
-ALPINE_MIRROR="__ALPINE_MIRROR__"
-ALPINE_VER="__ALPINE_VER__"
-if [ -z "$APK_BIN" ]; then
-    echo "Fetching Alpine apk.static..."
-    IDX_URL="${ALPINE_MIRROR}/${ALPINE_VER}/main/x86_64/APKINDEX.tar.gz"
-    PKG_VER="$(curl -fsSL "$IDX_URL" | tar -xOzf - APKINDEX | awk '/^P:apk-tools-static$/{f=1;next} f&&/^V:/{print substr($0,3); exit} /^$/{f=0}')"
-    if [ -z "$PKG_VER" ]; then
-        echo "ERROR: could not reach Alpine mirror ($IDX_URL). Connect to Wi-Fi/Ethernet first."
-        exit 1
-    fi
-    PKG_URL="${ALPINE_MIRROR}/${ALPINE_VER}/main/x86_64/apk-tools-static-${PKG_VER}.apk"
-    curl -fsSL "$PKG_URL" | tar -xOzf - sbin/apk.static > /run/sbm/apk.static
-    chmod 0755 /run/sbm/apk.static
-    APK_BIN=/run/sbm/apk.static
+if [ ! -x /sbin/apk ] || [ -z "$(ls /etc/apk/keys 2>/dev/null)" ]; then
+    echo "ERROR: apk or the pinned Alpine signing keys are missing from the base image"
+    exit 1
 fi
 
-[ -f /etc/apk/repositories ] || printf "%s/%s/main\n%s/%s/community\n" "$ALPINE_MIRROR" "$ALPINE_VER" "$ALPINE_MIRROR" "$ALPINE_VER" > /etc/apk/repositories
-echo "Installing lightweight Xorg fbdev + Openbox + GParted + xterm into RAM overlay..."
-"$APK_BIN" --allow-untrusted --no-cache add \
-    xorg-server xf86-video-fbdev xf86-input-libinput xinit openbox gparted xterm font-dejavu
+mkdir -p "$ROOT/etc/apk/keys"
+cp /etc/apk/repositories "$ROOT/etc/apk/repositories"
+cp /etc/apk/keys/* "$ROOT/etc/apk/keys/"
+cp /etc/resolv.conf "$ROOT/etc/resolv.conf" 2>/dev/null || true
+echo "Installing Xorg fbdev + Openbox + GParted + xterm into $ROOT (signature-verified)..."
+# Package scripts chroot into $ROOT: give them /dev and /proc in a private namespace.
+unshare -m /bin/sh -eu -c '
+    R=/opt/desktop
+    mkdir -p "$R/dev" "$R/proc"
+    mount --make-rprivate / 2>/dev/null || true
+    mount --rbind /dev "$R/dev"
+    mount -t proc proc "$R/proc"
+    /sbin/apk --root "$R" --initdb -U --no-cache add \\
+        alpine-baselayout busybox xorg-server xf86-video-fbdev xf86-input-libinput xinit \\
+        openbox gparted xterm font-dejavu
+'
 
-cat >/root/.xinitrc <<'EOF'
+mkdir -p "$ROOT/root"
+cat >"$ROOT/root/.xinitrc" <<'EOF'
 #!/bin/sh
 openbox &
 exec gparted
 EOF
-chmod 0755 /root/.xinitrc
+chmod 0755 "$ROOT/root/.xinitrc"
 
-echo "SUCCESS: Opt-in Desktop + GParted installed! Launch with: startx (or from SSH: startx &)"
-""".replace("__ALPINE_MIRROR__", ALPINE_MIRROR).replace("__ALPINE_VER__", ALPINE_VER)
+echo "SUCCESS: Opt-in Desktop + GParted installed! Launch with: /usr/lib/sbm/start-desktop"
+"""
     )
     install_desktop.chmod(0o755)
+
+    # Launch Xorg/Openbox/GParted inside /opt/desktop with a private mount namespace.
+    start_desktop = sbm_lib / "start-desktop"
+    start_desktop.write_text(
+        """#!/bin/sh
+set -eu
+ROOT=/opt/desktop
+if [ ! -x "$ROOT/usr/bin/startx" ]; then
+    echo "Desktop is not installed (run /usr/lib/sbm/install-desktop first)" >&2
+    exit 1
+fi
+cp /etc/resolv.conf "$ROOT/etc/resolv.conf" 2>/dev/null || true
+exec unshare -m /bin/sh -eu -c '
+    R=/opt/desktop
+    for d in dev proc sys run tmp; do mkdir -p "$R/$d"; done
+    mount --make-rprivate / 2>/dev/null || true
+    mount --rbind /dev "$R/dev"
+    mount -t proc proc "$R/proc"
+    mount --rbind /sys "$R/sys"
+    mount --bind /run "$R/run"
+    mount --bind /tmp "$R/tmp"
+    exec chroot "$R" /usr/bin/env -i HOME=/root TERM=linux \\
+        PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \\
+        /usr/bin/startx "$@"
+' start-desktop "$@"
+"""
+    )
+    start_desktop.chmod(0o755)
 
 
 def read_module_deps(mod_dir: pathlib.Path) -> dict[str, list[str]]:
@@ -1573,9 +1682,9 @@ def build_initramfs(rootfs: pathlib.Path, kver: str, out_initrd: pathlib.Path) -
         # Copy busybox + symlinks
         shutil.copy2(rootfs / "bin" / "busybox", ird / "bin" / "busybox")
         for tool in [
-            "sh", "ash", "cat", "cp", "cut", "dd", "echo", "grep", "head",
+            "sh", "ash", "cat", "chmod", "cp", "cut", "dd", "echo", "grep", "head",
             "ls", "mkdir", "mknod", "mount", "mv", "rm", "sed", "sleep",
-            "stat", "sync", "tail", "tr", "umount", "awk",
+            "stat", "sync", "tail", "tr", "umount", "awk", "od",
         ]:
             (ird / "bin" / tool).symlink_to("/bin/busybox")
         for tool in ["losetup", "mdev", "switch_root", "reboot", "poweroff"]:
@@ -1777,6 +1886,36 @@ if [ -z "$ROOT_DEV" ] || [ -z "$VERITY_DEV" ]; then
 fi
 
 echo "$ROOT_DEV" > /run/sbm/root-source
+
+# Boot-ESP identity (§5.1): record the GPT disk GUID of the physical disk holding the
+# verified root BEFORE `toram` swaps in loop devices. Never trust /dev/sdX names later.
+gpt_disk_guid() {
+    ss="$(cat "/sys/class/block/$1/queue/logical_block_size" 2>/dev/null || echo 512)"
+    [ "$(dd if="/dev/$1" bs=1 skip="$ss" count=8 2>/dev/null)" = "EFI PART" ] || return 0
+    h="$(dd if="/dev/$1" bs=1 skip=$((ss + 56)) count=16 2>/dev/null | od -An -v -tx1 | tr -d ' \\n')"
+    [ "${#h}" -eq 32 ] || return 0
+    b() { echo "$h" | cut -c$(($1 * 2 + 1))-$(($1 * 2 + 2)); }
+    printf '%s%s%s%s-%s%s-%s%s-%s-%s\\n' "$(b 3)" "$(b 2)" "$(b 1)" "$(b 0)" "$(b 5)" "$(b 4)" \\
+        "$(b 7)" "$(b 6)" "$(echo "$h" | cut -c17-20)" "$(echo "$h" | cut -c21-32)"
+}
+ROOT_NAME="${ROOT_DEV##*/}"
+ROOT_DISK=""
+for blk in /sys/class/block/*; do
+    [ -e "$blk/partition" ] && continue
+    if [ -d "$blk/$ROOT_NAME" ]; then
+        ROOT_DISK="${blk##*/}"
+        break
+    fi
+done
+DISK_GUID=""
+[ -n "$ROOT_DISK" ] && DISK_GUID="$(gpt_disk_guid "$ROOT_DISK")"
+if [ -n "$DISK_GUID" ]; then
+    printf '{"schema_version":"1.0","gpt_disk_guid":"%s","root_partuuid":"%s","verity_partuuid":"%s"}\\n' \\
+        "$DISK_GUID" "$ROOT_UUID" "$VERITY_UUID" > /run/sbm/backing-disk-identity.json
+    chmod 0644 /run/sbm/backing-disk-identity.json
+else
+    echo "SBM initrd: boot disk GPT GUID unreadable; signed components disabled for this boot" > /dev/kmsg 2>/dev/null || true
+fi
 # Default `sbm.toram=demand`: mount dm-verity SquashFS directly so Linux page cache loads
 # ONLY the ~10-15 MiB of actually-used blocks (0 bytes of unused firmware copied into RAM, ~5.5s faster boot!).
 # Pass `sbm.toram=always` on kernel cmdline to pre-copy the entire image into RAM.
@@ -1808,22 +1947,32 @@ if ! veritysetup open "$ROOT_DEV" sbm-root "$VERITY_DEV" "$ROOTHASH"; then
 fi
 
 boot_stage "Mounting the recovery filesystem"
-mount -t squashfs -o ro /dev/mapper/sbm-root /mnt/ro || {
+# §3.2: the verified SquashFS IS the root, read-only. No writable upperdir ever covers
+# /sbin, /bin, /lib or /usr; only runtime/config mountpoints are writable.
+mount -t squashfs -o ro /dev/mapper/sbm-root /newroot || {
     finish_boot_status "Cannot start: failed to mount the recovery filesystem"
     echo "SBM INITRD FATAL: failed to mount verified SquashFS root"
     exec /bin/sh
 }
 mount -t tmpfs -o mode=0755 tmpfs /mnt/rw
-mkdir -p /mnt/rw/upper /mnt/rw/work
-mount -t overlay overlay -o lowerdir=/mnt/ro,upperdir=/mnt/rw/upper,workdir=/mnt/rw/work /newroot || {
-    finish_boot_status "Cannot start: failed to mount the recovery overlay"
-    echo "SBM INITRD FATAL: failed to mount overlay root"
-    exec /bin/sh
-}
+for d in etc var; do
+    mkdir -p "/mnt/rw/$d/upper" "/mnt/rw/$d/work"
+    mount -t overlay overlay -o "lowerdir=/newroot/$d,upperdir=/mnt/rw/$d/upper,workdir=/mnt/rw/$d/work" "/newroot/$d" || {
+        finish_boot_status "Cannot start: failed to mount writable /$d"
+        echo "SBM INITRD FATAL: failed to mount /$d overlay"
+        exec /bin/sh
+    }
+done
+mount -t tmpfs -o mode=1777,nosuid,nodev tmpfs /newroot/tmp
+mount -t tmpfs -o mode=0700 tmpfs /newroot/root
+mount -t tmpfs -o mode=0755,nosuid,nodev tmpfs /newroot/opt/desktop
 finish_boot_status "Starting the graphical interface"
-mkdir -p /newroot/run
-mount --move /run /newroot/run
-umount /proc /sys /dev 2>/dev/null || true
+for d in run proc sys dev; do
+    mount --move "/$d" "/newroot/$d" || {
+        echo "SBM INITRD FATAL: failed to move /$d into the verified root"
+        exec /bin/sh
+    }
+done
 exec switch_root /newroot /sbin/sbm-init
 """
         )
@@ -1954,13 +2103,13 @@ def assemble_gpt_disk(
 
 def main() -> int:
     repo_root = pathlib.Path(__file__).resolve().parent.parent
-    out_dir = repo_root / "build" / "images"
+    out_dir = pathlib.Path(os.environ.get("SBM_IMAGE_OUT_DIR", repo_root / "build" / "images"))
     cache_dir = repo_root / "build" / "alpine-cache"
     out_dir.mkdir(parents=True, exist_ok=True)
     cache_dir.mkdir(parents=True, exist_ok=True)
 
     efi_stub = find_efi_stub(repo_root, cache_dir)
-    sbm_cored, sbm_ctl, sbm_recovery_ui = build_rust_musl_binaries(repo_root)
+    sbm_cored, sbm_ctl, sbm_recovery_ui, sbm_component_boot = build_rust_musl_binaries(repo_root)
     sbm_live = build_internal_installer(repo_root)
 
     repos = [
@@ -1995,7 +2144,9 @@ def main() -> int:
         manifest_obj = install_alpine_packages_native(resolved_pkgs, cache_dir, rootfs, by_name)
 
         kver = prune_kernel_and_firmware(rootfs)
-        write_rootfs_config_and_init(rootfs, sbm_cored, sbm_ctl, sbm_recovery_ui, sbm_live)
+        write_rootfs_config_and_init(
+            rootfs, sbm_cored, sbm_ctl, sbm_recovery_ui, sbm_live, sbm_component_boot
+        )
 
         # Extract kernel before deleting /boot from rootfs (UKI holds the kernel)
         vmlinuz = work / "vmlinuz-lts"
@@ -2062,9 +2213,10 @@ def main() -> int:
             uki_path,
         )
 
-        # Build minimal FAT32 ESP image (48+ MiB)
+        # FAT32 ESP image: >= 96 MiB so signed components, their `.prev` copies and a trial
+        # loader fit next to the UKI (§5.2 headroom).
         esp_img = work / "esp.img"
-        esp_mib = max(48, ((uki_path.stat().st_size * 2) // (1024 * 1024)) + 16)
+        esp_mib = max(96, ((uki_path.stat().st_size * 2) // (1024 * 1024)) + 64)
         with esp_img.open("wb") as f:
             f.truncate(esp_mib * 1024 * 1024)
         mkfs_vfat = find_tool(["mkfs.vfat", "mkfs.fat"])

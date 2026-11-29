@@ -11,6 +11,7 @@ use sbm_runtime::transact;
 fn main() {
     let args: Vec<String> = env::args().skip(1).collect();
     let request = match args.first().map(String::as_str) {
+        Some("ssh-gate") => exit(sbm_cored::ssh_monitor::run_ssh_gate()),
         Some("internal-install") => {
             if let Err(err) = internal_install(&args[1..]) {
                 eprintln!("{err}");
@@ -34,19 +35,7 @@ fn main() {
             ClientRequest::SetBrightness { percent }
         }
         Some("tools") => ClientRequest::ToolProbe,
-        Some("install-desktop") => {
-            let status = std::process::Command::new("/usr/lib/sbm/install-desktop")
-                .args(&args[1..])
-                .status();
-            match status {
-                Ok(st) if st.success() => return,
-                Ok(st) => exit(st.code().unwrap_or(1)),
-                Err(err) => {
-                    eprintln!("failed to run /usr/lib/sbm/install-desktop: {err}");
-                    exit(1);
-                }
-            }
-        }
+        Some("install-desktop") => ClientRequest::InstallDesktop,
         Some("gparted") => ClientRequest::Launch {
             tool: LaunchTool::Gparted,
         },
@@ -78,7 +67,7 @@ fn main() {
         }
         Some("help") | Some("--help") => {
             eprintln!(
-                "usage: sbm-ctl [snapshot|brightness <percent>|tools|install-desktop|gparted|terminal|remote-status|remote-enable|remote-disable|reboot|shutdown|boot-manager|boot-target <id>]"
+                "usage: sbm-ctl [snapshot|brightness <percent>|tools|install-desktop|gparted|terminal|remote-status|remote-enable|remote-disable|ssh-gate|reboot|shutdown|boot-manager|boot-target <id>]"
             );
             return;
         }
@@ -89,7 +78,10 @@ fn main() {
     };
     match transact(&request) {
         Ok(ClientResponse::Error { message, .. })
-            if matches!(request, ClientRequest::SetBrightness { .. }) =>
+            if matches!(
+                request,
+                ClientRequest::SetBrightness { .. } | ClientRequest::InstallDesktop
+            ) =>
         {
             eprintln!("{message}");
             exit(1);
@@ -136,10 +128,15 @@ fn submit_install(request: Value) -> Result<Value, String> {
 fn internal_install(args: &[String]) -> Result<(), String> {
     let report = match args {
         [op] if op == "inspect" => submit_install(json!({"action": "inspect"}))?,
-        [op, disk, profile] if op == "preview" => submit_install(json!({"action": "prepare", "disk_id": disk, "profile": profile}))?,
-        [op, disk, profile] if op == "install" => {
-            let plan = submit_install(json!({"action": "prepare", "disk_id": disk, "profile": profile}))?;
-            confirm_install(&plan)?
+        [op, disk, profile, options @ ..] if matches!(op.as_str(), "preview" | "install") => {
+            let mut request = json!({"action": "prepare", "disk_id": disk, "profile": profile});
+            if options == ["--carry-dev-components"] {
+                request["carry_dev_components"] = Value::Bool(true);
+            } else if !options.is_empty() {
+                return Err("Optional install flag is --carry-dev-components".into());
+            }
+            let plan = submit_install(request)?;
+            if op == "install" { confirm_install(&plan)? } else { plan }
         }
         [op, disk, action] if op == "maintenance" => {
             let plan = submit_install(json!({"action": "prepare_maintenance", "disk_id": disk, "operation": action}))?;
@@ -150,7 +147,7 @@ fn internal_install(args: &[String]) -> Result<(), String> {
             let plan = submit_install(json!({"action": "prepare_resize", "disk_id": disk, "partuuid": partuuid, "mib": mib, "download": true}))?;
             if op == "shrink" { confirm_install(&plan)? } else { plan }
         }
-        _ => return Err("Usage: sbm-ctl internal-install inspect | preview <disk-id> <full|uefi_only> | install <disk-id> <full|uefi_only> | preview-shrink/shrink <disk-id> <partuuid> <MiB> | maintenance <disk-id> <repair|uninstall|remove_partitions|rollback>".into()),
+        _ => return Err("Usage: sbm-ctl internal-install inspect | preview/install <disk-id> <full|uefi_only> [--carry-dev-components] | preview-shrink/shrink <disk-id> <partuuid> <MiB> | maintenance <disk-id> <repair|uninstall|remove_partitions|rollback>".into()),
     };
     println!(
         "{}",
@@ -179,12 +176,18 @@ fn confirm_install(plan: &Value) -> Result<Value, String> {
         .ok_or("Missing reviewed plan ID")?;
     let bitlocker = plan["bitlocker"] == true;
     let backup = plan["storage"]["destructive"] == true;
+    let carries_dev = plan["dev_components"]
+        .as_array()
+        .is_some_and(|components| !components.is_empty());
     let mut confirmation = format!("APPLY {id}");
     if backup {
         confirmation.push_str(" WITH BACKUP");
     }
     if bitlocker {
         confirmation.push_str(" WITH RECOVERY KEY");
+    }
+    if carries_dev {
+        confirmation.push_str(" WITH DEV COMPONENTS");
     }
     print!("Type {confirmation} to apply: ");
     io::stdout().flush().map_err(|err| err.to_string())?;
@@ -195,7 +198,10 @@ fn confirm_install(plan: &Value) -> Result<Value, String> {
     if input.trim() != confirmation {
         return Err("Plan was not confirmed".into());
     }
-    submit_install(
-        json!({"action": "apply", "plan_id": id, "bitlocker_ack": bitlocker, "backup_ack": backup}),
-    )
+    let mut request =
+        json!({"action": "apply", "plan_id": id, "bitlocker_ack": bitlocker, "backup_ack": backup});
+    if carries_dev {
+        request["dev_components_ack"] = Value::Bool(true);
+    }
+    submit_install(request)
 }

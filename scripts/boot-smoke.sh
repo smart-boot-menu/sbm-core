@@ -160,7 +160,9 @@ def shoot(name):
 
 while time.time() < deadline and alive(pid):
     text = read_serial()
-    desktop = "SBM_DESKTOP_READY" in text or "SBM_UI_READY" in text
+    desktop = any(marker in text for marker in (
+        "SBM_DESKTOP_READY", "SBM_UI_READY", "sbm-component-boot: recovery-ui ready",
+    ))
     if desktop and desktop_at is None:
         desktop_at = time.time()
     if desktop and shots == 0 and time.time() - desktop_at > 3:
@@ -183,6 +185,8 @@ while time.time() < deadline and alive(pid):
 names = (
     "SBM_DESKTOP_READY",
     "SBM_UI_READY",
+    "sbm-component-boot: cored ready",
+    "sbm-component-boot: recovery-ui ready",
     "SBM_TORAM_MODE",
     "SBM_BOOT_METRICS",
     "SBM_IDLE_MEM",

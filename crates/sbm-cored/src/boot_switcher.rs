@@ -141,6 +141,7 @@ pub fn schedule(esp: &EspCandidate, root: &Path, request: &LocalBootRequest) -> 
         lba("size")?
     )
     .to_ascii_lowercase();
+    let _guard = crate::bootnext_lock()?;
     let report = firmware(&["-v"])?;
     if report.lines().any(|line| line.starts_with("BootNext:")) {
         return Err("A firmware one-shot boot is already scheduled".into());

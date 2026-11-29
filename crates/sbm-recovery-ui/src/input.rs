@@ -24,18 +24,24 @@ pub enum UiEvent {
     MouseMoveRel(i32, i32),
     MouseMoveAbs(i32, i32),
     MouseDown,
-    RemoteMouseDown,
     MouseUp,
-    KeyChar(char),
-    KeyBackspace,
-    KeyEnter,
-    KeyEscape,
-    KeyTab,
-    KeyUp,
-    KeyDown,
-    KeyLeft,
-    KeyRight,
-    KeyF2Shell,
+    RemoteClick { x: i32, y: i32 },
+    Key(Key),
+    RemoteKey(Key),
+}
+
+#[derive(Clone, Copy, Debug)]
+pub enum Key {
+    Char(char),
+    Backspace,
+    Enter,
+    Escape,
+    Tab,
+    Up,
+    Down,
+    Left,
+    Right,
+    F2,
 }
 
 #[derive(Deserialize)]
@@ -77,7 +83,7 @@ pub fn spawn_input_watchers(tx: Sender<UiEvent>, screen_w: u32, screen_h: u32) {
     // 2. Remote browser input watcher (`/run/sbm/remote-input.jsonl` written by `sbm-cored`)
     thread::spawn(move || {
         let path = PathBuf::from("/run/sbm/remote-input.jsonl");
-        let mut offset: u64 = 0;
+        let mut offset = fs::metadata(&path).map_or(0, |meta| meta.len());
         loop {
             if let Ok(meta) = fs::metadata(&path) {
                 let len = meta.len();
@@ -141,48 +147,32 @@ fn dispatch_remote_line(line: &str, tx: &Sender<UiEvent>) {
             let _ = tx.send(UiEvent::MouseMoveAbs(x, y));
         }
         RemoteInputMsg::Click { x, y } => {
-            let _ = tx.send(UiEvent::MouseMoveAbs(x, y));
-            let _ = tx.send(UiEvent::RemoteMouseDown);
-            let _ = tx.send(UiEvent::MouseUp);
+            let _ = tx.send(UiEvent::RemoteClick { x, y });
         }
-        RemoteInputMsg::Key { key } => match key.as_str() {
-            "Enter" => {
-                let _ = tx.send(UiEvent::KeyEnter);
-            }
-            "Backspace" => {
-                let _ = tx.send(UiEvent::KeyBackspace);
-            }
-            "Escape" => {
-                let _ = tx.send(UiEvent::KeyEscape);
-            }
-            "Tab" => {
-                let _ = tx.send(UiEvent::KeyTab);
-            }
-            "ArrowUp" => {
-                let _ = tx.send(UiEvent::KeyUp);
-            }
-            "ArrowDown" => {
-                let _ = tx.send(UiEvent::KeyDown);
-            }
-            "ArrowLeft" => {
-                let _ = tx.send(UiEvent::KeyLeft);
-            }
-            "ArrowRight" => {
-                let _ = tx.send(UiEvent::KeyRight);
-            }
-            "F2" => {
-                let _ = tx.send(UiEvent::KeyF2Shell);
-            }
-            s if s.chars().count() == 1 => {
-                if let Some(ch) = s.chars().next() {
-                    let _ = tx.send(UiEvent::KeyChar(ch));
+        RemoteInputMsg::Key { key } => {
+            let key = match key.as_str() {
+                "Enter" => Key::Enter,
+                "Backspace" => Key::Backspace,
+                "Escape" => Key::Escape,
+                "Tab" => Key::Tab,
+                "ArrowUp" => Key::Up,
+                "ArrowDown" => Key::Down,
+                "ArrowLeft" => Key::Left,
+                "ArrowRight" => Key::Right,
+                "F2" => Key::F2,
+                text => {
+                    let mut chars = text.chars();
+                    match (chars.next(), chars.next()) {
+                        (Some(ch), None) => Key::Char(ch),
+                        _ => return,
+                    }
                 }
-            }
-            _ => {}
-        },
+            };
+            let _ = tx.send(UiEvent::RemoteKey(key));
+        }
         RemoteInputMsg::Text { text } => {
             for ch in text.chars() {
-                let _ = tx.send(UiEvent::KeyChar(ch));
+                let _ = tx.send(UiEvent::RemoteKey(Key::Char(ch)));
             }
         }
     }
@@ -359,35 +349,35 @@ fn read_evdev_loop(
                 }
                 match code {
                     1 => {
-                        let _ = tx.send(UiEvent::KeyEscape);
+                        let _ = tx.send(UiEvent::Key(Key::Escape));
                     }
                     14 => {
-                        let _ = tx.send(UiEvent::KeyBackspace);
+                        let _ = tx.send(UiEvent::Key(Key::Backspace));
                     }
                     15 => {
-                        let _ = tx.send(UiEvent::KeyTab);
+                        let _ = tx.send(UiEvent::Key(Key::Tab));
                     }
                     28 | 96 => {
-                        let _ = tx.send(UiEvent::KeyEnter);
+                        let _ = tx.send(UiEvent::Key(Key::Enter));
                     }
                     60 => {
-                        let _ = tx.send(UiEvent::KeyF2Shell);
+                        let _ = tx.send(UiEvent::Key(Key::F2));
                     }
                     103 => {
-                        let _ = tx.send(UiEvent::KeyUp);
+                        let _ = tx.send(UiEvent::Key(Key::Up));
                     }
                     108 => {
-                        let _ = tx.send(UiEvent::KeyDown);
+                        let _ = tx.send(UiEvent::Key(Key::Down));
                     }
                     105 => {
-                        let _ = tx.send(UiEvent::KeyLeft);
+                        let _ = tx.send(UiEvent::Key(Key::Left));
                     }
                     106 => {
-                        let _ = tx.send(UiEvent::KeyRight);
+                        let _ = tx.send(UiEvent::Key(Key::Right));
                     }
                     _ => {
                         if let Some(ch) = linux_keycode_to_char(code, shift) {
-                            let _ = tx.send(UiEvent::KeyChar(ch));
+                            let _ = tx.send(UiEvent::Key(Key::Char(ch)));
                         }
                     }
                 }

@@ -13,36 +13,102 @@ use std::os::unix::net::{UnixListener, UnixStream};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use sbm_protocol::BootSuccessReport;
+use sbm_component_boot::fsutil::{
+    chown_best_effort, read_bounded, resolve_ci_for_write, write_atomic, write_durable,
+};
+use sbm_component_boot::layout::Layout;
+use sbm_component_boot::lock::{LockGuard, lock_timeout};
+use sbm_protocol::{
+    AppearanceConfig, BootSuccessReport, MARKER_MAX_BYTES, RuntimeComponentState, ServiceReady,
+    negotiate_protocol,
+};
 use sbm_runtime::discover::{backing_disk, infer_installed_os, parse_lsblk};
 use sbm_runtime::handoff::{
-    BOOT_ESP_VARIABLE, EspCandidate, cmdline_value, decode_efivar_utf16, load_handoff,
-    native_cpu_arch, read_integrated, select_integrated_esp, write_esp_record,
+    BOOT_ESP_VARIABLE, EspCandidate, cmdline_value, load_handoff, native_cpu_arch, read_integrated,
+    write_esp_record,
 };
 use sbm_runtime::hostinfo::{
     cpu_count, cpu_model, gpu_label, parse_ip_addr, parse_meminfo, parse_uptime,
     read_os_release_value, renderer_hint,
 };
 use sbm_runtime::ipc::{
-    ClientRequest, ClientResponse, HardwareInfo, LaunchTool, PowerAction, SOCKET_PATH,
-    SystemSnapshot, ToolReport, read_message, tool_catalog, write_message,
+    ClientRequest, ClientResponse, HardwareInfo, IPC_FEATURES, IPC_PROTOCOL_MAX, IPC_PROTOCOL_MIN,
+    LaunchTool, PowerAction, SOCKET_PATH, SystemSnapshot, ToolReport, read_message, tool_catalog,
+    write_message,
 };
 use sbm_runtime::plan::validate_plan;
 use sbm_runtime::{HandoffLoad, SBM_VERSION, SLOT_A_TARGET_ID};
-use sbm_types::{BootTargetId, ComponentKind, SCHEMA_VERSION_V1, SbmErrorCode};
+use sbm_types::{BootTargetId, ComponentId, ComponentKind, SCHEMA_VERSION_V1, SbmErrorCode};
 
 mod backlight;
 mod boot_switcher;
+mod components;
+mod devkeys;
 mod internal_install;
 mod lan_ota;
 mod mdns;
+mod peer;
 mod remote_screen;
+pub mod ssh_monitor;
+#[cfg(test)]
+mod testutil;
+mod wifi_ctl;
 
-const BOOT_EFI_MOUNT: &str = "/run/sbm/boot-efi";
+/// The single canonical runtime RW mountpoint of the boot ESP (§5.1.3).
+pub(crate) const EFI_MOUNT: &str = "/efi";
+const ESP_LOCK_TIMEOUT: Duration = Duration::from_secs(5);
+/// Runtime appearance shared with the UI and the remote screen (`0640 root:sbm`).
+pub(crate) const APPEARANCE_PATH: &str = "/run/sbm/appearance.json";
+const APPEARANCE_ESP_PATH: &str = "EFI/sbm/state/appearance.json";
+const APPEARANCE_MAX_BYTES: u64 = 4 * 1024;
+const INSTALL_DESKTOP: &str = "/usr/lib/sbm/install-desktop";
+const START_DESKTOP: &str = "/usr/lib/sbm/start-desktop";
+const DESKTOP_STARTX: &str = "/opt/desktop/usr/bin/startx";
+/// `sbm-cored` exit status for an orderly staged self-reload (§7.1).
+pub const EXIT_STAGED_RELOAD: u8 = 75;
+
+static RELOAD_REQUESTED: AtomicBool = AtomicBool::new(false);
+
+/// Why [`serve`] returned.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ServeExit {
+    /// The listener closed.
+    Stopped,
+    /// A verified `cored` was staged; the supervisor applies it on exit 75.
+    Reload,
+}
+
+pub(crate) fn layout() -> &'static Layout {
+    static LAYOUT: OnceLock<Layout> = OnceLock::new();
+    LAYOUT.get_or_init(Layout::system)
+}
+
+/// `flock(/run/sbm/boot-esp.lock)`, shared with `sbm-live` and the supervisor helpers.
+pub(crate) fn esp_lock() -> Result<LockGuard, String> {
+    lock_timeout(&layout().boot_esp_lock(), ESP_LOCK_TIMEOUT)
+        .map_err(|err| format!("boot ESP is busy: {err}"))
+}
+
+pub(crate) fn bootnext_lock() -> Result<LockGuard, String> {
+    lock_timeout(&layout().run_sbm().join("bootnext.lock"), ESP_LOCK_TIMEOUT)
+        .map_err(|err| format!("BootNext is busy: {err}"))
+}
+
+/// Ask the accept loop to return [`ServeExit::Reload`] once in-flight work finishes.
+pub(crate) fn request_staged_reload() {
+    RELOAD_REQUESTED.store(true, Ordering::SeqCst);
+    // Wake the blocking accept().
+    let _ = UnixStream::connect(SOCKET_PATH);
+}
+
+fn reload_requested() -> bool {
+    RELOAD_REQUESTED.load(Ordering::SeqCst)
+}
 
 enum AfterAction {
     None,
@@ -55,7 +121,7 @@ struct Handled {
     after: AfterAction,
 }
 
-pub fn serve() -> Result<(), String> {
+pub fn serve() -> Result<ServeExit, String> {
     let _ = protect_backing_device();
     kmsg(&format!("SBM_TORAM_MODE={}", toram_mode()));
     let dir = Path::new("/run/sbm");
@@ -72,19 +138,28 @@ pub fn serve() -> Result<(), String> {
     if let Some(gid) = sbm_gid {
         let _ = chown(socket_path, Some(0), Some(gid));
     }
-    let boot = snapshot();
-    kmsg(&format!(
-        "SBM_BOOT_METRICS mode={} mem_total_kib={} mem_available_kib={} kernel={} backing={} handoff_verified={}",
-        boot.toram_mode,
-        boot.memory.total_kib,
-        boot.memory.available_kib,
-        boot.kernel,
-        boot.backing_disk.as_deref().unwrap_or("none"),
-        boot.handoff_verified,
-    ));
+    // The LAN API (when enabled and not revoked) is bound before readiness so the
+    // supervisor never starts the UI ahead of a reachable daemon (§7.1.4).
+    lan_ota::prebind_api_listener();
+    write_cored_ready();
     lan_ota::spawn_boot_provisioning();
+    thread::spawn(|| {
+        let boot = snapshot();
+        kmsg(&format!(
+            "SBM_BOOT_METRICS mode={} mem_total_kib={} mem_available_kib={} kernel={} backing={} handoff_verified={}",
+            boot.toram_mode,
+            boot.memory.total_kib,
+            boot.memory.available_kib,
+            boot.kernel,
+            boot.backing_disk.as_deref().unwrap_or("none"),
+            boot.handoff_verified,
+        ));
+    });
     eprintln!("sbm-cored listening on {SOCKET_PATH}");
     for connection in listener.incoming() {
+        if reload_requested() {
+            break;
+        }
         let mut stream = match connection {
             Ok(stream) => stream,
             Err(err) => {
@@ -92,16 +167,16 @@ pub fn serve() -> Result<(), String> {
                 continue;
             }
         };
-        if !peer_allowed(&stream) {
+        let Some(peer) = peer::credentials(&stream).filter(|peer| peer::allowed(*peer)) else {
             let _ = write_message(
                 &mut stream,
                 &ClientResponse::Error {
-                    message: "local socket peer is not root or the sbm user".to_string(),
+                    message: "local socket peer is not root, sbm-ui or the sbm user".to_string(),
                     code: Some(SbmErrorCode::UnauthorizedScope),
                 },
             );
             continue;
-        }
+        };
         let request = match read_message::<ClientRequest>(&mut stream) {
             Ok(request) => request,
             Err(err) => {
@@ -115,25 +190,65 @@ pub fn serve() -> Result<(), String> {
                 continue;
             }
         };
-        let handled =
-            if matches!(request, ClientRequest::InternalInstall { .. }) && !root_peer(&stream) {
-                error(
-                    "Internal installation requires a local root operator",
-                    Some(SbmErrorCode::UnauthorizedScope),
-                )
-            } else {
-                handle(request)
-            };
+        let handled = if request.is_local_only() && !peer::is_local_console(peer) {
+            error(
+                "This action is only available from the local console",
+                Some(SbmErrorCode::UnauthorizedScope),
+            )
+        } else {
+            handle(request)
+        };
         let _ = write_message(&mut stream, &handled.response);
         let _ = stream.flush();
         drop(stream);
-        match handled.after {
-            AfterAction::None => {}
-            AfterAction::Reboot => delayed_systemctl(&["reboot"]),
-            AfterAction::PowerOff => delayed_systemctl(&["poweroff"]),
+        run_after(handled.after);
+        if reload_requested() {
+            break;
         }
     }
-    Ok(())
+    if reload_requested() {
+        kmsg("SBM_CORED_RELOAD staged=1 exit=75");
+        // Let in-flight HTTP responses (the deploy that staged us) drain.
+        thread::sleep(Duration::from_millis(300));
+        drop(listener);
+        let _ = fs::remove_file(socket_path);
+        return Ok(ServeExit::Reload);
+    }
+    Ok(ServeExit::Stopped)
+}
+
+pub(crate) fn run_after(after: AfterAction) {
+    match after {
+        AfterAction::None => {}
+        AfterAction::Reboot => schedule_power(true),
+        AfterAction::PowerOff => schedule_power(false),
+    }
+}
+
+/// `/run/sbm/cored.ready` (`{"pid","build_id"}`, `0644 root:sbm`).
+fn write_cored_ready() {
+    let layout = layout();
+    let build_id = sbm_component_boot::state::read_state(layout)
+        .and_then(|state| {
+            state
+                .status(ComponentId::Cored)
+                .and_then(|status| status.build_id.clone())
+        })
+        .unwrap_or_else(|| "base".to_string());
+    let ready = ServiceReady {
+        pid: std::process::id(),
+        build_id,
+    };
+    let path = layout.cored_ready();
+    match serde_json::to_vec(&ready) {
+        Ok(bytes) if bytes.len() <= MARKER_MAX_BYTES => {
+            if let Err(err) = write_atomic(&path, &bytes, 0o644) {
+                eprintln!("cored.ready: {err}");
+            }
+            chown_best_effort(&path, 0, group_gid("sbm"));
+        }
+        _ => eprintln!("cored.ready: marker does not encode"),
+    }
 }
 
 pub fn protect_backing_device() -> bool {
@@ -181,8 +296,7 @@ pub fn protect_backing_device() -> bool {
             continue;
         }
         if mounts.iter().any(|(device, point, _)| {
-            same_block_device(device, &dev)
-                && (point == "/efi" || point == BOOT_EFI_MOUNT || point == "/boot")
+            same_block_device(device, &dev) && (point == EFI_MOUNT || point == "/boot")
         }) {
             continue;
         }
@@ -285,7 +399,198 @@ fn handle(request: ClientRequest) -> Handled {
         }
         ClientRequest::Power { action } => power(action),
         ClientRequest::InternalInstall { request } => internal_install::handle(request),
+        ClientRequest::Hello {
+            protocol_min,
+            protocol_max,
+        } => match negotiate_protocol(
+            IPC_PROTOCOL_MIN,
+            IPC_PROTOCOL_MAX,
+            protocol_min,
+            protocol_max,
+        ) {
+            Ok(_) => Handled {
+                response: ClientResponse::Hello {
+                    protocol_min: IPC_PROTOCOL_MIN,
+                    protocol_max: IPC_PROTOCOL_MAX,
+                    features: IPC_FEATURES.iter().map(|f| (*f).to_string()).collect(),
+                },
+                after: AfterAction::None,
+            },
+            Err(code) => error("Incompatible sbm-cored IPC protocol version", Some(code)),
+        },
+        ClientRequest::GetComponents => Handled {
+            response: ClientResponse::Components {
+                state: Box::new(component_state()),
+            },
+            after: AfterAction::None,
+        },
+        ClientRequest::ResetComponents { scope } => match components::reset_local(scope) {
+            Ok(message) => ack(message),
+            Err((message, code)) => error(message, Some(code)),
+        },
+        ClientRequest::SetAppearance {
+            dark,
+            high_contrast,
+            tinted,
+        } => match set_appearance(AppearanceConfig::new(dark, high_contrast, tinted)) {
+            Ok(message) => ack(message),
+            Err(message) => error(message, Some(SbmErrorCode::StorageIoError)),
+        },
+        ClientRequest::WifiScan => match wifi_ctl::scan() {
+            Ok((iface, networks)) => Handled {
+                response: ClientResponse::WifiNetworks { iface, networks },
+                after: AfterAction::None,
+            },
+            Err(message) => error(message, None),
+        },
+        ClientRequest::WifiConnect { ssid, psk, hidden } => {
+            match wifi_ctl::connect(&ssid, &psk, hidden) {
+                Ok(message) => ack(message),
+                Err(message) => error(message, None),
+            }
+        }
+        ClientRequest::InstallDesktop => match install_desktop() {
+            Ok(message) => ack(message),
+            Err((message, code)) => error(message, code),
+        },
+        ClientRequest::SetFbconBound { bound } => {
+            sbm_component_boot::console::set_fbcon_bound(layout(), bound);
+            ack(if bound {
+                "text console bound"
+            } else {
+                "text console released"
+            })
+        }
+        ClientRequest::EnrollDevKey { key_json } => match devkeys::enroll_on_esp(&key_json) {
+            Ok(message) => ack(message),
+            Err(message) => error(message, Some(SbmErrorCode::UnauthorizedScope)),
+        },
+        ClientRequest::RevokeDevKey { key_id } => match devkeys::revoke_on_esp(&key_id) {
+            Ok(message) => ack(message),
+            Err(message) => error(message, Some(SbmErrorCode::UnauthorizedScope)),
+        },
     }
+}
+
+/// `/run/sbm/components/state.json`, or "everything on base" when absent.
+pub(crate) fn component_state() -> RuntimeComponentState {
+    let layout = layout();
+    sbm_component_boot::state::read_state(layout).unwrap_or_else(|| {
+        let release = sbm_component_boot::inputs::load_base(layout)
+            .map(|base| base.release)
+            .unwrap_or_else(|_| sbm_component_boot::inputs::fallback_release());
+        sbm_component_boot::state::base_state(&release, false, Some("state.json missing"))
+    })
+}
+
+pub(crate) fn production_trust() -> bool {
+    sbm_component_boot::inputs::load_base(layout())
+        .map(|base| base.release.production_trust)
+        .unwrap_or(true)
+}
+
+pub(crate) fn read_appearance() -> Option<AppearanceConfig> {
+    let bytes = read_bounded(Path::new(APPEARANCE_PATH), APPEARANCE_MAX_BYTES).ok()??;
+    sbm_verify::parse_strict_json(&bytes, APPEARANCE_MAX_BYTES as usize).ok()
+}
+
+/// Runtime copy first (always succeeds on tmpfs), then the shared ESP preference that
+/// `sbm-uefi` reads on the next boot.
+static APPEARANCE_WRITE: Mutex<()> = Mutex::new(());
+
+fn set_appearance(config: AppearanceConfig) -> Result<String, String> {
+    let _guard = APPEARANCE_WRITE.lock().unwrap_or_else(|p| p.into_inner());
+    let bytes = serde_json::to_vec(&config).map_err(|err| err.to_string())?;
+    write_runtime_appearance(&bytes)?;
+    match with_boot_esp(|root| {
+        let path = resolve_ci_for_write(root, APPEARANCE_ESP_PATH)
+            .or_else(|| {
+                let state = sbm_component_boot::fsutil::resolve_ci(root, "EFI/sbm")?.join("state");
+                fs::create_dir_all(&state).ok()?;
+                resolve_ci_for_write(root, APPEARANCE_ESP_PATH)
+            })
+            .ok_or("boot ESP has no EFI/sbm directory")?;
+        write_durable(&path, &bytes, 0o600).map_err(|err| err.to_string())
+    }) {
+        Ok(()) => Ok("appearance saved".into()),
+        Err(err) => {
+            kmsg(&format!("SBM_APPEARANCE_PERSIST_ERROR err={err}"));
+            Ok("appearance applied for this session (boot ESP unavailable)".into())
+        }
+    }
+}
+
+fn write_runtime_appearance(bytes: &[u8]) -> Result<(), String> {
+    let path = Path::new(APPEARANCE_PATH);
+    write_atomic(path, bytes, 0o640).map_err(|err| err.to_string())?;
+    chown_best_effort(path, 0, group_gid("sbm"));
+    Ok(())
+}
+
+/// Seed `/run/sbm/appearance.json` from the ESP once per boot (UEFI may have changed it).
+pub(crate) fn seed_runtime_appearance() {
+    let _guard = APPEARANCE_WRITE.lock().unwrap_or_else(|p| p.into_inner());
+    if Path::new(APPEARANCE_PATH).exists() {
+        return;
+    }
+    let config = with_boot_esp(|root| {
+        let stored = sbm_component_boot::fsutil::resolve_ci(root, APPEARANCE_ESP_PATH)
+            .and_then(|path| read_bounded(&path, APPEARANCE_MAX_BYTES).ok().flatten())
+            .and_then(|bytes| {
+                sbm_verify::parse_strict_json::<AppearanceConfig>(
+                    &bytes,
+                    APPEARANCE_MAX_BYTES as usize,
+                )
+                .ok()
+            })
+            .filter(|value| value.schema_version == SCHEMA_VERSION_V1);
+        Ok(stored
+            .or_else(|| components::bundle_appearance(root))
+            .unwrap_or_default())
+    })
+    .unwrap_or_default();
+    if let Ok(bytes) = serde_json::to_vec(&config) {
+        let _ = write_runtime_appearance(&bytes);
+    }
+}
+
+fn install_desktop() -> Result<String, (String, Option<SbmErrorCode>)> {
+    if production_trust() {
+        return Err((
+            "The desktop extension is disabled on production builds".into(),
+            Some(SbmErrorCode::UnauthorizedScope),
+        ));
+    }
+    if !Path::new(INSTALL_DESKTOP).exists() {
+        return Err(("install-desktop is not part of this image".into(), None));
+    }
+    let log = File::create("/run/sbm/install-desktop.log")
+        .map_err(|err| (format!("install-desktop log: {err}"), None))?;
+    let _ = fs::set_permissions(
+        "/run/sbm/install-desktop.log",
+        fs::Permissions::from_mode(0o640),
+    );
+    chown_best_effort(
+        Path::new("/run/sbm/install-desktop.log"),
+        0,
+        group_gid("sbm"),
+    );
+    let err_log = log.try_clone().map_err(|err| (err.to_string(), None))?;
+    let mut child = Command::new(INSTALL_DESKTOP)
+        .stdin(Stdio::null())
+        .stdout(Stdio::from(log))
+        .stderr(Stdio::from(err_log))
+        .spawn()
+        .map_err(|err| (format!("install-desktop: {err}"), None))?;
+    kmsg(&format!("SBM_INSTALL_DESKTOP pid={}", child.id()));
+    thread::spawn(move || {
+        let status = child.wait();
+        kmsg(&format!("SBM_INSTALL_DESKTOP_EXIT status={status:?}"));
+    });
+    Ok(
+        "Installing the desktop extension into /opt/desktop (see /run/sbm/install-desktop.log)"
+            .into(),
+    )
 }
 
 fn snapshot() -> SystemSnapshot {
@@ -325,13 +630,11 @@ fn snapshot() -> SystemSnapshot {
         snap.nics = nics;
     }
     snap.tools = tool_presence();
-    let (handoff, boot_mount) = read_handoff_with(|uuid| {
-        select_integrated_esp(
-            &esp_candidates(&snap.disks),
-            uuid,
-            snap.backing_disk.as_deref(),
-        )
-    });
+    let components = component_state();
+    snap.dev_signed_active = components.dev_signed_active();
+    snap.components = components.components;
+    snap.appearance = read_appearance();
+    let (handoff, boot_mount) = read_handoff();
     snap.boot_targets = handoff.boot_targets();
     snap.boot_events = boot_switcher::events(boot_mount.as_deref());
     snap.handoff = handoff.detail;
@@ -339,7 +642,9 @@ fn snapshot() -> SystemSnapshot {
     snap.renderer = active_renderer(boot_mount.as_deref());
     snap.brightness_percent = backlight::status();
     let lan_line = lan_ota::summary_line();
-    snap.ssh_connected = ssh_connected();
+    let ssh = ssh_monitor::collect_ssh_status(snap.uptime_secs);
+    snap.ssh_connected = !ssh.sessions.is_empty();
+    snap.ssh = ssh;
     snap.ssh_host_fingerprint = lan_ota::ssh_host_fingerprint();
     snap.remote_enabled = remote_enabled() || lan_line.is_some();
     snap.remote_detail = if let Some(lan) = lan_line {
@@ -415,21 +720,6 @@ fn snapshot_storage() -> Vec<sbm_runtime::DiscoveredDisk> {
             Vec::new()
         }
     }
-}
-
-fn esp_candidates(disks: &[sbm_runtime::DiscoveredDisk]) -> Vec<EspCandidate> {
-    disks
-        .iter()
-        .flat_map(|disk| {
-            disk.partitions.iter().map(|part| EspCandidate {
-                path: part.device_path.clone(),
-                partuuid: part.partuuid.clone(),
-                parttype: part.parttype.clone(),
-                fstype: part.fstype.clone(),
-                parent_disk: Some(disk.device_path.clone()),
-            })
-        })
-        .collect()
 }
 
 fn active_renderer(boot_mount: Option<&Path>) -> String {
@@ -563,6 +853,11 @@ fn launch_gparted() -> Result<String, String> {
     if internal_install::busy() {
         return Err("Close the internal installer before launching GParted".into());
     }
+    // Direct-framebuffer Alpine image: GParted lives in the opt-in /opt/desktop chroot
+    // and runs under its own X server (`start-desktop`, private mount namespace).
+    if Path::new(DESKTOP_STARTX).exists() && Path::new(START_DESKTOP).exists() {
+        return launch_desktop_gparted();
+    }
     let path = first_existing(&[
         "/usr/libexec/gpartedbin",
         "/usr/sbin/gpartedbin",
@@ -635,6 +930,52 @@ fn launch_gparted() -> Result<String, String> {
     } else {
         "GParted started through XWayland. The root image is RAM-resident, so the previous boot disk is not the running root.".to_string()
     })
+}
+
+fn launch_desktop_gparted() -> Result<String, String> {
+    let log = File::create("/run/sbm/desktop.log").or_else(|_| File::open("/dev/null"));
+    let mut command = Command::new(START_DESKTOP);
+    command.stdin(Stdio::null()).stdout(Stdio::null());
+    if let Ok(log) = log {
+        command.stderr(Stdio::from(log));
+    }
+    let protected = toram_mode() == "backing-protected";
+    let lease = if protected {
+        let disk = current_backing_disk().ok_or_else(|| {
+            "backing-protected mode could not resolve the recovery backing disk; refusing to start GParted".to_string()
+        })?;
+        Some(GpartedDiskLease::acquire(disk)?)
+    } else {
+        None
+    };
+    let mut child = match command.spawn() {
+        Ok(child) => child,
+        Err(err) => {
+            drop(lease);
+            return Err(format!("start-desktop: {err}"));
+        }
+    };
+    kmsg(&format!(
+        "SBM_GPARTED_LAUNCHED pid={} via=start-desktop",
+        child.id()
+    ));
+    thread::spawn(move || {
+        let _ = child.wait();
+        drop(lease);
+    });
+    Ok(if protected {
+        "GParted desktop started on a new console. The boot disk is held read-only because this system is not RAM-resident.".to_string()
+    } else {
+        "GParted desktop started on a new console.".to_string()
+    })
+}
+
+/// Whether a GParted session currently holds a backing-disk lease (blocks `cored` reload).
+pub(crate) fn gparted_active() -> bool {
+    gparted_ro_tracker()
+        .lock()
+        .map(|guard| !guard.counts.is_empty())
+        .unwrap_or(true)
 }
 
 fn launch_terminal() -> Result<String, String> {
@@ -751,44 +1092,6 @@ fn remote_response(password: Option<String>) -> Handled {
     }
 }
 
-fn ssh_connected() -> bool {
-    // OpenSSH advertises authenticated sessions as user@TTY or user@notty.
-    // Its listener, pre-auth workers and privileged monitors use other titles.
-    fs::read_dir("/proc").is_ok_and(|entries| {
-        entries.flatten().any(|entry| {
-            if !entry
-                .file_name()
-                .as_encoded_bytes()
-                .iter()
-                .all(u8::is_ascii_digit)
-            {
-                return false;
-            }
-            let proc = entry.path();
-            fs::read_to_string(proc.join("comm")).is_ok_and(|comm| {
-                matches!(comm.trim(), "sshd" | "sshd-session")
-                    && fs::read(proc.join("cmdline"))
-                        .is_ok_and(|bytes| authenticated_ssh_title(&bytes))
-            })
-        })
-    })
-}
-
-fn authenticated_ssh_title(cmdline: &[u8]) -> bool {
-    let Some(title) = cmdline
-        .split(|b| *b == 0)
-        .next()
-        .and_then(|part| std::str::from_utf8(part).ok())
-    else {
-        return false;
-    };
-    title
-        .strip_prefix("sshd-session: ")
-        .or_else(|| title.strip_prefix("sshd: "))
-        .and_then(|session| session.split_once('@'))
-        .is_some_and(|(user, terminal)| !user.is_empty() && !terminal.trim().is_empty())
-}
-
 fn remote_enabled() -> bool {
     Path::new("/var/lib/sbm/remote.authorized").exists()
 }
@@ -802,29 +1105,60 @@ fn current_backing_disk() -> Option<String> {
         .or_else(|| read_line("/run/sbm/root-source").and_then(|source| resolve_disk(&source)))
 }
 
-fn resolve_boot_esp_candidate() -> Result<EspCandidate, String> {
-    let expected = read_efivar(BOOT_ESP_VARIABLE)
-        .and_then(|bytes| decode_efivar_utf16(&bytes))
-        .ok_or("boot ESP EFI variable is missing")?;
-    resolve_esp(&expected)
+/// Strict boot-ESP resolution (§5.1.2): backing-disk identity + `LoaderDevicePartUUID`
+/// (or the single ESP on that disk) + vfat signature. Fails closed; never scans other
+/// disks or falls back to labels.
+pub(crate) fn resolve_boot_esp_candidate() -> Result<EspCandidate, String> {
+    let resolved = sbm_component_boot::esp::resolve_once(layout())
+        .map_err(|err| format!("boot ESP unresolved: {err}"))?;
+    Ok(EspCandidate {
+        path: resolved.device.to_string_lossy().into_owned(),
+        partuuid: Some(resolved.partuuid),
+        parttype: Some(sbm_component_boot::gpt::ESP_TYPE_GUID.to_string()),
+        fstype: Some("vfat".to_string()),
+        parent_disk: Some(format!("/dev/{}", resolved.disk)),
+    })
 }
 
+/// The strictly resolved boot ESP, which must also be the partition `expected` names
+/// (handoff / legacy command-line identity).
 fn resolve_esp(expected: &str) -> Result<EspCandidate, String> {
-    let backing = current_backing_disk();
-    select_integrated_esp(
-        &esp_candidates(&discover_storage()?),
-        expected,
-        backing.as_deref(),
-    )
+    let esp = resolve_boot_esp_candidate()?;
+    if esp
+        .partuuid
+        .as_deref()
+        .is_some_and(|uuid| uuid.eq_ignore_ascii_case(expected.trim()))
+    {
+        Ok(esp)
+    } else {
+        Err("the handoff names a partition that is not the verified boot ESP".into())
+    }
 }
 
-fn boot_efi_mount(esp: &EspCandidate) -> Result<PathBuf, String> {
+/// Mount (or reuse) the boot ESP RW at `/efi` while holding `boot-esp.lock`.
+pub(crate) fn boot_efi_mount(esp: &EspCandidate) -> Result<PathBuf, String> {
+    let guard = esp_lock()?;
+    mount_efi_locked(esp, &guard)
+}
+
+/// Run `f` against the RW boot ESP with `boot-esp.lock` held for the whole call.
+pub(crate) fn with_boot_esp<T>(f: impl FnOnce(&Path) -> Result<T, String>) -> Result<T, String> {
+    let guard = esp_lock()?;
+    let esp = resolve_boot_esp_candidate()?;
+    let root = mount_efi_locked(&esp, &guard)?;
+    f(&root)
+}
+
+/// Callers prove they hold `boot-esp.lock` (flock is per open file, so taking it twice
+/// in one process would self-deadlock).
+fn mount_efi_locked(esp: &EspCandidate, _held: &LockGuard) -> Result<PathBuf, String> {
     set_ro(&esp.path, false);
     let mounts = mount_table();
-    for point in ["/efi", BOOT_EFI_MOUNT, "/boot"] {
+    // Reuse an identity-checked mount; never create a duplicate vfat mount.
+    for point in [EFI_MOUNT, "/boot"] {
         if let Some((_, _, opts)) = verified_esp_mount(&mounts, point, &esp.path) {
             if opts.split(',').any(|o| o == "ro") {
-                let status = Command::new("mount")
+                let status = Command::new(mount_bin())
                     .args(["-o", "remount,rw", point])
                     .status()
                     .map_err(|err| err.to_string())?;
@@ -835,38 +1169,41 @@ fn boot_efi_mount(esp: &EspCandidate) -> Result<PathBuf, String> {
             return Ok(PathBuf::from(point));
         }
     }
-    let efi_taken = mounts.iter().any(|(_, point, _)| point == "/efi");
-    let target = if efi_taken {
-        PathBuf::from(BOOT_EFI_MOUNT)
-    } else {
-        PathBuf::from("/efi")
-    };
-    if mounts
-        .iter()
-        .any(|(_, point, _)| Path::new(point) == target)
-    {
-        return Err("boot ESP mount point is occupied".into());
+    if mounts.iter().any(|(_, point, _)| point == EFI_MOUNT) {
+        return Err(format!("{EFI_MOUNT} is occupied by another filesystem"));
     }
-    fs::create_dir_all(&target).map_err(|err| err.to_string())?;
-    let status = Command::new("mount")
+    if let Some((_, point, _)) = mounts
+        .iter()
+        .find(|(device, _, _)| same_block_device(device, &esp.path))
+    {
+        return Err(format!(
+            "the boot ESP is already mounted at {point}; refusing a second vfat mount"
+        ));
+    }
+    fs::create_dir_all(EFI_MOUNT).map_err(|err| err.to_string())?;
+    let status = Command::new(mount_bin())
         .args([
             "-t",
             "vfat",
             "-o",
-            "rw,uid=0,gid=0,fmask=0177,dmask=0077",
+            "rw,noexec,nosuid,nodev,uid=0,gid=0,fmask=0177,dmask=0077",
             &esp.path,
+            EFI_MOUNT,
         ])
-        .arg(&target)
         .status()
         .map_err(|err| err.to_string())?;
     if !status.success() {
         return Err(format!(
-            "failed to mount verified boot ESP {} at {}",
-            esp.path,
-            target.display()
+            "failed to mount verified boot ESP {} at {EFI_MOUNT}",
+            esp.path
         ));
     }
-    Ok(target)
+    Ok(PathBuf::from(EFI_MOUNT))
+}
+
+fn mount_bin() -> String {
+    first_existing(&["/bin/mount", "/usr/bin/mount", "/sbin/mount"])
+        .unwrap_or_else(|| "mount".into())
 }
 
 fn verified_esp_mount<'a>(
@@ -912,7 +1249,7 @@ fn read_handoff_with(
         {
             // Legacy diagnostics may read an existing, identity-checked mount.
             let mounts = mount_table();
-            if let Some((_, point, _)) = ["/efi", "/boot", BOOT_EFI_MOUNT]
+            if let Some((_, point, _)) = [EFI_MOUNT, "/boot"]
                 .into_iter()
                 .find_map(|point| verified_esp_mount(&mounts, point, &esp.path))
             {
@@ -1261,31 +1598,65 @@ fn random_password() -> Result<String, String> {
     random_password_from_reader(&mut file)
 }
 
-fn delayed_systemctl(args: &[&str]) {
-    let args: Vec<String> = args.iter().map(|arg| (*arg).to_string()).collect();
+/// Reboot (`true`) or power off after the IPC/HTTP reply has been flushed.
+///
+/// Under the Rust PID-1 supervisor the request is a signal to PID 1 (`SIGINT` reboot,
+/// `SIGUSR2` poweroff), which stops services, `syncfs`es and unmounts `/efi` itself.
+/// Legacy images fall back to `systemctl`, then to `sync` + `reboot -f`/`poweroff -f`.
+pub(crate) fn schedule_power(reboot: bool) {
     thread::spawn(move || {
         thread::sleep(Duration::from_millis(400));
+        if signal_supervisor(reboot) {
+            return;
+        }
+        let verb = if reboot { "reboot" } else { "poweroff" };
         if first_existing(&["/usr/bin/systemctl", "/usr/sbin/systemctl"]).is_some() {
-            let _ = Command::new(systemctl_bin()).args(&args).status();
+            let _ = Command::new(systemctl_bin()).arg(verb).status();
             return;
         }
         if let Some(sync_bin) = first_existing(&["/bin/sync", "/usr/bin/sync"]) {
             let _ = Command::new(sync_bin).status();
         }
-        match args.first().map(String::as_str) {
-            Some("reboot") => {
-                let bin = first_existing(&["/sbin/reboot", "/usr/sbin/reboot"])
-                    .unwrap_or_else(|| "reboot".into());
-                let _ = Command::new(bin).arg("-f").status();
-            }
-            Some("poweroff") => {
-                let bin = first_existing(&["/sbin/poweroff", "/usr/sbin/poweroff"])
-                    .unwrap_or_else(|| "poweroff".into());
-                let _ = Command::new(bin).arg("-f").status();
-            }
-            _ => {}
-        }
+        let bin = first_existing(&[&format!("/sbin/{verb}"), &format!("/usr/sbin/{verb}")])
+            .unwrap_or_else(|| verb.into());
+        let _ = Command::new(bin).arg("-f").status();
     });
+}
+
+pub(crate) fn schedule_reboot() {
+    schedule_power(true);
+}
+
+/// Only signal PID 1 when it is our supervisor: systemd treats `SIGUSR2` as "dump state".
+#[cfg(target_os = "linux")]
+fn signal_supervisor(reboot: bool) -> bool {
+    use rustix::process::{Pid, Signal, kill_process};
+    let supervised = fs::read_link("/proc/1/exe").is_ok_and(|exe| {
+        exe.file_name()
+            .is_some_and(|name| name == "sbm-component-boot")
+    });
+    if !supervised {
+        return false;
+    }
+    let signal = if reboot { Signal::INT } else { Signal::USR2 };
+    match kill_process(Pid::INIT, signal) {
+        Ok(()) => {
+            kmsg(&format!(
+                "SBM_POWER_SIGNAL pid=1 action={}",
+                if reboot { "reboot" } else { "poweroff" }
+            ));
+            true
+        }
+        Err(err) => {
+            kmsg(&format!("SBM_POWER_SIGNAL_FAILED err={err}"));
+            false
+        }
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn signal_supervisor(_reboot: bool) -> bool {
+    false
 }
 
 fn systemctl_bin() -> String {
@@ -1368,47 +1739,28 @@ fn error(message: impl Into<String>, code: Option<SbmErrorCode>) -> Handled {
     }
 }
 
-#[cfg(target_os = "linux")]
-fn root_peer(stream: &UnixStream) -> bool {
-    use std::os::fd::AsFd;
-    rustix::net::sockopt::get_socket_peercred(stream.as_fd())
-        .is_ok_and(|cred| cred.uid.as_raw() == 0)
-}
-
-#[cfg(not(target_os = "linux"))]
-fn root_peer(_stream: &UnixStream) -> bool {
-    false
-}
-
-#[cfg(target_os = "linux")]
-fn peer_allowed(stream: &UnixStream) -> bool {
-    // `UnixStream::peer_cred` is still unstable on Rust 1.100 (feature
-    // `peer_credentials_unix_socket`). rustix reads `SO_PEERCRED` instead.
-    use std::os::fd::AsFd;
-    match rustix::net::sockopt::get_socket_peercred(stream.as_fd()) {
-        Ok(cred) => cred.uid.as_raw() == 0 || cred.uid.as_raw() == 1000,
-        Err(_) => false,
-    }
-}
-
-#[cfg(not(target_os = "linux"))]
-fn peer_allowed(_stream: &UnixStream) -> bool {
-    true
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
     fn ssh_indicator_only_matches_authenticated_session_processes() {
-        assert!(authenticated_ssh_title(b"sshd-session: root@notty\0"));
-        assert!(authenticated_ssh_title(b"sshd: operator@pts/0\0"));
-        assert!(!authenticated_ssh_title(
+        assert!(ssh_monitor::authenticated_ssh_title(
+            b"sshd-session: root@notty\0"
+        ));
+        assert!(ssh_monitor::authenticated_ssh_title(
+            b"sshd: operator@pts/0\0"
+        ));
+        assert!(ssh_monitor::authenticated_ssh_title(
+            b"sshd-session: root\0"
+        ));
+        assert!(!ssh_monitor::authenticated_ssh_title(
             b"sshd: /usr/sbin/sshd [listener]\0"
         ));
-        assert!(!authenticated_ssh_title(b"sshd-session: root [priv]\0"));
-        assert!(!authenticated_ssh_title(
+        assert!(!ssh_monitor::authenticated_ssh_title(
+            b"sshd-session: root [priv]\0"
+        ));
+        assert!(!ssh_monitor::authenticated_ssh_title(
             b"sshd-session: unknown [preauth]\0"
         ));
     }

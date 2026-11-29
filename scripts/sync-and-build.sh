@@ -6,7 +6,7 @@
 set -euo pipefail
 root=$(cd "$(dirname "$0")/.." && pwd)
 common_dir="${root}/../sbm-common"
-expected_common_rev=${SBM_COMMON_REV:-abe3029c831f05d77d10cfb214a0c236903d00d9}
+expected_common_rev=${SBM_COMMON_REV:-36a096be16395151eb7b67fb0d5a46730bcc1934}
 
 if [ ! -d "${common_dir}/.git" ]; then
     echo "expected sbm-common git checkout at ${common_dir}" >&2

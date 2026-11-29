@@ -12,6 +12,7 @@ pub mod hostinfo;
 pub mod ipc;
 pub mod plan;
 pub mod toram;
+pub mod wifi;
 
 pub use catalog::inspect_catalog_plan;
 pub use discover::{DiscoveredDisk, DiscoveredPartition, InstalledOs, parse_lsblk};

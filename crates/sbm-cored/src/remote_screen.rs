@@ -3,22 +3,21 @@
 //! for Recovery Linux.
 //!
 //! Zero Wayland, zero X11, zero VNC daemon: streams compact QOI frames written
-//! by `sbm-recovery-ui` (`/run/sbm/screen.qoi`) to any modern web browser and
+//! by `sbm-recovery-ui` (`/run/sbm/ui/screen.qoi`) to any modern web browser and
 //! forwards pointer/keyboard events back via `/run/sbm/remote-input.jsonl`.
 
-use std::fs::{self, OpenOptions};
-use std::io::Write;
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Write};
 use std::net::TcpStream;
-use std::path::Path;
-use std::process::{Command, Stdio};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt, chown};
+use std::sync::Mutex;
 
 use serde_json::{Value, json};
 
-const SCREEN_QOI_PATH: &str = "/run/sbm/screen.qoi";
+const SCREEN_QOI_PATH: &str = "/run/sbm/ui/screen.qoi";
 const SCREEN_CLIENT_PING_PATH: &str = "/run/sbm/screen-client.ts";
 const REMOTE_INPUT_PATH: &str = "/run/sbm/remote-input.jsonl";
-const INSTALL_DESKTOP_BIN: &str = "/usr/lib/sbm/install-desktop";
-const DESKTOP_LOG_PATH: &str = "/run/sbm/desktop-install.log";
+static REMOTE_INPUT_LOCK: Mutex<()> = Mutex::new(());
 
 pub fn write_raw_response(
     stream: &mut TcpStream,
@@ -37,9 +36,15 @@ pub fn write_raw_response(
 }
 
 pub fn serve_screen_html(stream: &mut TcpStream, hostname: &str, version: &str) {
+    let scheme = if crate::read_appearance().is_some_and(|appearance| !appearance.dark) {
+        "light"
+    } else {
+        "dark"
+    };
     let html = SCREEN_HTML
         .replace("__SBM_HOST__", &html_escape(hostname))
-        .replace("__SBM_VER__", &html_escape(version));
+        .replace("__SBM_VER__", &html_escape(version))
+        .replace("__SBM_SCHEME__", scheme);
     write_raw_response(
         stream,
         200,
@@ -50,9 +55,9 @@ pub fn serve_screen_html(stream: &mut TcpStream, hostname: &str, version: &str) 
 }
 
 pub fn serve_screen_frame(stream: &mut TcpStream) {
-    let _ = fs::create_dir_all("/run/sbm");
-    let _ = fs::write(SCREEN_CLIENT_PING_PATH, b"1");
-    match fs::read(SCREEN_QOI_PATH) {
+    let _ = open_shared_runtime(SCREEN_CLIENT_PING_PATH, OpenOptions::new().write(true))
+        .and_then(|mut file| file.write_all(b"1"));
+    match read_screen_frame() {
         Ok(bytes) if bytes.len() >= 22 && &bytes[0..4] == b"qoif" => {
             write_raw_response(stream, 200, "OK", "application/octet-stream", &bytes);
         }
@@ -61,6 +66,39 @@ pub fn serve_screen_frame(stream: &mut TcpStream) {
             write_raw_response(stream, 503, "Service Unavailable", "application/json", msg);
         }
     }
+}
+
+fn read_screen_frame() -> io::Result<Vec<u8>> {
+    use rustix::fs::{Mode, OFlags, open};
+    // The UI owns the screenshot directory. Open only a regular file there.
+    let fd = open(
+        SCREEN_QOI_PATH,
+        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK,
+        Mode::empty(),
+    )?;
+    let file = File::from(fd);
+    if !file.metadata()?.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "screenshot is not a regular file",
+        ));
+    }
+    let max_qoi_bytes = 22 + 7680 * 4320 * 4;
+    sbm_component_boot::fsutil::read_bounded_from(file, max_qoi_bytes)
+}
+
+fn open_shared_runtime(path: &str, options: &mut OpenOptions) -> io::Result<File> {
+    let file = options.create(true).mode(0o640).open(path)?;
+    let metadata = file.metadata()?;
+    if metadata.mode() & 0o777 != 0o640 {
+        file.set_permissions(fs::Permissions::from_mode(0o640))?;
+    }
+    if let Some(gid) = crate::group_gid("sbm")
+        && metadata.gid() != gid
+    {
+        chown(path, Some(0), Some(gid))?;
+    }
+    Ok(file)
 }
 
 pub fn accept_screen_input(body: &[u8]) -> Result<Value, String> {
@@ -72,46 +110,30 @@ pub fn accept_screen_input(body: &[u8]) -> Result<Value, String> {
     if !matches!(kind, "move" | "click" | "key" | "text") {
         return Err(format!("unsupported input type `{kind}`"));
     }
-    let line = serde_json::to_string(&v).map_err(|e| e.to_string())?;
-    let _ = fs::create_dir_all("/run/sbm");
+    let mut line = serde_json::to_string(&v).map_err(|e| e.to_string())?;
+    line.push('\n');
+    let _guard = REMOTE_INPUT_LOCK
+        .lock()
+        .map_err(|_| "remote input queue is unavailable")?;
     // Cap log size so long sessions never accumulate unbounded tmpfs bytes.
     if let Ok(meta) = fs::metadata(REMOTE_INPUT_PATH)
         && meta.len() > 256 * 1024
     {
         let _ = fs::write(REMOTE_INPUT_PATH, "");
     }
-    let mut f = OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(REMOTE_INPUT_PATH)
+    let mut f = open_shared_runtime(REMOTE_INPUT_PATH, OpenOptions::new().append(true))
         .map_err(|e| format!("failed to write remote input queue: {e}"))?;
-    writeln!(f, "{line}").map_err(|e| format!("failed to append remote input: {e}"))?;
+    f.write_all(line.as_bytes())
+        .map_err(|e| format!("failed to append remote input: {e}"))?;
     Ok(json!({ "ok": true, "queued": kind }))
 }
 
 pub fn trigger_install_desktop() -> Result<Value, String> {
-    if !Path::new(INSTALL_DESKTOP_BIN).is_file() {
-        return Err(
-            "opt-in desktop installer (/usr/lib/sbm/install-desktop) is not present".into(),
-        );
-    }
-    let _ = fs::create_dir_all("/run/sbm");
-    let log_file = OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(DESKTOP_LOG_PATH)
-        .map_err(|e| format!("failed to open desktop install log: {e}"))?;
-    let log_err = log_file.try_clone().map_err(|e| e.to_string())?;
-    Command::new(INSTALL_DESKTOP_BIN)
-        .stdin(Stdio::null())
-        .stdout(Stdio::from(log_file))
-        .stderr(Stdio::from(log_err))
-        .spawn()
-        .map_err(|e| format!("failed to launch install-desktop: {e}"))?;
+    crate::install_desktop().map_err(|(message, _)| message)?;
     Ok(json!({
         "ok": true,
         "status": "started",
-        "log": DESKTOP_LOG_PATH,
+        "log": "/run/sbm/install-desktop.log",
     }))
 }
 
@@ -123,31 +145,32 @@ fn html_escape(s: &str) -> String {
 }
 
 const SCREEN_HTML: &str = r#"<!doctype html>
-<html lang="en">
+<html lang="en" data-scheme="__SBM_SCHEME__">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Recovery Linux — Remote Screen (__SBM_HOST__.local)</title>
 <style>
-  :root { color-scheme: dark; }
+  :root { color-scheme: dark; --bg:#000; --panel:#111; --card:#161616; --line:#3a3a3a; --text:#fff; --muted:#a3a3a3; --dim:#737373; }
+  :root[data-scheme="light"] { color-scheme: light; --bg:#fff; --panel:#f7f7f7; --card:#fff; --line:#d4d4d4; --text:#000; --muted:#5c5c5c; --dim:#737373; }
   * { box-sizing: border-box; }
-  body { margin: 0; background: #0b0f17; color: #f1f5f9; font-family: system-ui, -apple-system, sans-serif; display: flex; flex-direction: column; height: 100vh; overflow: hidden; }
-  header { display: flex; align-items: center; gap: 12px; padding: 10px 16px; background: #121926; border-bottom: 1px solid #2e3e58; font-size: 13px; }
-  .badge { padding: 3px 9px; border-radius: 999px; font-weight: 600; background: #123852; color: #38bdf8; }
-  .dot { width: 9px; height: 9px; border-radius: 50%; background: #f59e0b; display: inline-block; }
-  .dot.ok { background: #22c55e; }
-  .dot.err { background: #ef4444; }
+  body { margin: 0; background: var(--bg); color: var(--text); font-family: system-ui, -apple-system, sans-serif; display: flex; flex-direction: column; height: 100vh; overflow: hidden; }
+  header { display: flex; align-items: center; gap: 12px; padding: 10px 16px; background: var(--panel); border-bottom: 1px solid var(--line); font-size: 13px; }
+  .badge { padding: 3px 9px; border-radius: 999px; font-weight: 600; background: var(--card); color: var(--text); border: 1px solid var(--line); }
+  .dot { width: 9px; height: 9px; border-radius: 50%; background: #e6b450; display: inline-block; }
+  .dot.ok { background: #3ddc97; }
+  .dot.err { background: #ff5d5d; }
   .spacer { flex: 1; }
-  button { background: #182132; color: #f1f5f9; border: 1px solid #2e3e58; border-radius: 7px; padding: 6px 12px; cursor: pointer; font-size: 13px; }
-  button:hover { background: #212e44; border-color: #38bdf8; }
-  button.danger:hover { border-color: #ef4444; color: #fca5a5; }
+  button { background: var(--card); color: var(--text); border: 1px solid var(--line); border-radius: 7px; padding: 6px 12px; cursor: pointer; font-size: 13px; }
+  button:hover { background: var(--panel); border-color: var(--text); }
+  button.danger:hover { border-color: #ff5d5d; color: #ff5d5d; }
   main { flex: 1; display: flex; align-items: center; justify-content: center; padding: 12px; overflow: hidden; position: relative; }
-  canvas { max-width: 100%; max-height: 100%; border-radius: 10px; border: 1px solid #2e3e58; box-shadow: 0 18px 48px rgba(0,0,0,0.55); cursor: crosshair; background: #0b0f17; outline: none; }
-  #authOverlay { position: absolute; inset: 0; background: rgba(11,15,23,0.92); display: none; align-items: center; justify-content: center; }
-  .card { background: #121926; border: 1px solid #2e3e58; border-radius: 12px; padding: 24px; width: min(440px, 92vw); }
+  canvas { max-width: 100%; max-height: 100%; border-radius: 10px; border: 1px solid var(--line); cursor: crosshair; background: var(--bg); outline: none; }
+  #authOverlay { position: absolute; inset: 0; background: color-mix(in srgb, var(--bg) 92%, transparent); display: none; align-items: center; justify-content: center; }
+  .card { background: var(--panel); border: 1px solid var(--line); border-radius: 12px; padding: 24px; width: min(440px, 92vw); }
   .card h2 { margin: 0 0 8px; font-size: 18px; }
-  .card p { margin: 0 0 14px; color: #94a3b8; font-size: 13px; line-height: 1.5; }
-  input { width: 100%; padding: 10px 12px; border-radius: 8px; border: 1px solid #2e3e58; background: #0b0f17; color: #f1f5f9; font-family: monospace; margin-bottom: 12px; }
+  .card p { margin: 0 0 14px; color: var(--muted); font-size: 13px; line-height: 1.5; }
+  input { width: 100%; padding: 10px 12px; border-radius: 8px; border: 1px solid var(--line); background: var(--bg); color: var(--text); font-family: monospace; margin-bottom: 12px; }
 </style>
 </head>
 <body>
@@ -155,9 +178,9 @@ const SCREEN_HTML: &str = r#"<!doctype html>
   <span class="dot" id="dot"></span>
   <strong>Recovery Linux</strong>
   <span class="badge">__SBM_HOST__.local · __SBM_VER__</span>
-  <span id="status" style="color:#94a3b8">Connecting…</span>
+  <span id="status" style="color:var(--muted)">Connecting…</span>
   <span class="spacer"></span>
-  <span id="fps" style="color:#64748b;font-family:monospace"></span>
+  <span id="fps" style="color:var(--dim);font-family:monospace"></span>
   <button id="btnDesktop" title="Download & launch opt-in full desktop + GParted into RAM">Opt-In Desktop / GParted</button>
   <button id="btnReboot" class="danger">Reboot</button>
 </header>
@@ -168,7 +191,7 @@ const SCREEN_HTML: &str = r#"<!doctype html>
       <h2>Recovery Linux Remote Screen</h2>
       <p>Enter the LAN bearer token from <code>SBM Manager</code> (or open via <code>sbm-manager-cli remote screen</code>).</p>
       <input id="tokenInput" type="password" placeholder="Bearer token" autocomplete="off">
-      <button id="tokenSubmit" style="width:100%;background:#123852;border-color:#38bdf8">Connect to Screen</button>
+      <button id="tokenSubmit" style="width:100%">Connect to Screen</button>
     </div>
   </div>
 </main>

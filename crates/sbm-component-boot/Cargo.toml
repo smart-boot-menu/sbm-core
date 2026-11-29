@@ -1,0 +1,26 @@
+[package]
+name = "sbm-component-boot"
+description = "Recovery Linux signed-component boot verifier and Rust PID-1 supervisor (read-only dm-verity TCB)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+sbm-protocol.workspace = true
+sbm-types.workspace = true
+sbm-verify.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+rustix = { version = "1.1", default-features = false, features = ["std", "fs", "mount", "process", "system", "termios", "thread", "time"] }
+signal-hook = { version = "0.4", default-features = false }
+
+[dev-dependencies]
+sbm-verify = { workspace = true, features = ["sign"] }
+
+[[bin]]
+name = "sbm-component-boot"
+path = "src/main.rs"
